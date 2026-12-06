@@ -53,3 +53,7 @@ Largest reported stack frames: validate_board 104, ipropi_convert 80, adapter ap
 - RC06: reject external PWM runtime policy; require entire timer ownership and reject enabled channels and DIER at binding. Board still owns trigger/clock exclusivity and immutable bindings. Defensive invalid-channel path returns error. No runtime enforcement of every external writer.
 
 API 9.0 adds instance and diagnostic fields and changes external timer compatibility. Three new core scenarios (65 total), two adapter groups (11 total). All new CI results pending. RC02 and RC07–RC09 remain open; hardware qualification, integration example and license outstanding.
+
+## Stabilization pass 3
+
+API 9.0 revision 9547835093f5da665f2ae6517b0be22652416890 passed host run 47645751476 (65 scenarios per compiler), STM32 run 47645751447 (11 groups per compiler, ARM objects), and GCC analyzer run 47645751481. RC03–RC06 software regression evidence is now verified on that revision. See [resource analysis](RESOURCE_ANALYSIS.md) and [integration example](../examples/stm32g030_ph_en/README.md). The new example and integration mock are pending exact-revision CI. No release tag: RC02, RC07–RC09, linked-firmware stack validation and license remain open.

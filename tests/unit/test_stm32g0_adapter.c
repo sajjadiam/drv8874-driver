@@ -1,5 +1,6 @@
 /* Host register tests of the actual STM32G030 adapter. */
 #include "drv8874_stm32g0.h"
+#include "motor_example.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -199,6 +200,51 @@ static void test_invalid_runtime_channel(void)
     assert(gpio.BSRR == (4U << 16U));
 }
 
+/* Exercise the integration example through real core and adapter callbacks. */
+static void test_integration_example(void)
+{
+    motor_example_t motor = MOTOR_EXAMPLE_INITIALIZER;
+    drv8874_stm32g0_config_t hw = fixture(TIM3);
+    const drv8874_board_t board = {
+        .pmode = DRV8874_PMODE_LOW,
+        .imode = DRV8874_IMODE_GND,
+        .current_topology = DRV8874_CURRENT_REGULATE,
+        .vm_min_mv = 11000U,
+        .vm_max_mv = 14000U,
+        .pwm_hz = {20000U, 0U},
+        .peak_output_ma = 4000U,
+        .vref_min_uv = 900000U,
+        .vref_max_uv = 900000U,
+        .resistor_min_mohm = 1000000U,
+        .resistor_max_mohm = 1000000U,
+        .mirror_peak_ua = 1800U
+    };
+    hw.exti_fault_guard = true;
+    hw.fault.port = GPIOA;
+    mock_gpioa = (GPIO_TypeDef){.IDR = 8U};
+    mock_exti = (EXTI_TypeDef){.FTSR1 = 8U, .IMR1 = 8U};
+    mock_primask = 0U;
+    assert(motor_example_init(&motor, &hw, &board) == DRV8874_RESULT_OK);
+    assert(drv8874_wake(&motor.driver, 0U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(drv8874_clear_fault_latch(&motor.driver) == DRV8874_RESULT_OK);
+    assert(drv8874_wake(&motor.driver, 0U) == DRV8874_RESULT_ACCEPTED);
+    assert(motor_example_service(&motor, 999U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(motor_example_service(&motor, 1000U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(motor_example_service(&motor, 1001U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(motor_example_service(&motor, 3001U) == DRV8874_RESULT_OK);
+    assert(drv8874_drive(&motor.driver, DRV8874_DIRECTION_FORWARD, 2500U) ==
+           DRV8874_RESULT_OK);
+    assert(TIM3->CCR1 == 250U);
+    mock_exti.FPR1 = 8U;
+    assert(motor_example_fault_irq(&motor));
+    mock_exti.FPR1 = 0U; /* emulate W1C */
+    assert(motor_example_service(&motor, 3100U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(gpio.BSRR == (4U << 16U) || TIM3->CCR1 == 0U);
+    assert(TIM3->CCR1 == 0U);
+    assert(drv8874_drive(&motor.driver, DRV8874_DIRECTION_FORWARD, 2500U) ==
+           DRV8874_RESULT_FAULT_ACTIVE);
+}
+
 int main(void)
 {
     test_binding();
@@ -212,6 +258,7 @@ int main(void)
     test_exti_binding();
     test_exclusive_timer();
     test_invalid_runtime_channel();
-    puts("PASS: STM32 register checks (11 groups)");
+    test_integration_example();
+    puts("PASS: STM32 register checks (12 groups)");
     return 0;
 }

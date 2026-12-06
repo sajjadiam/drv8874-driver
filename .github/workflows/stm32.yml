@@ -1,9 +1,9 @@
 name: STM32G030 checks
 on:
   push:
-    paths: ['src/**', 'ports/**', 'tests/**', '.github/workflows/stm32.yml']
+    paths: ['src/**', 'ports/**', 'examples/**', 'tests/**', '.github/workflows/stm32.yml']
   pull_request:
-    paths: ['src/**', 'ports/**', 'tests/**', '.github/workflows/stm32.yml']
+    paths: ['src/**', 'ports/**', 'examples/**', 'tests/**', '.github/workflows/stm32.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,7 +37,7 @@ jobs:
         shell: bash
         run: |
           arm-none-eabi-gcc --version
-          for source in src/drv8874.c src/drv8874_ipropi.c ports/stm32/drv8874_stm32g0.c; do
+          for source in src/drv8874.c src/drv8874_ipropi.c ports/stm32/drv8874_stm32g0.c examples/stm32g030_ph_en/motor_example.c; do
             arm-none-eabi-gcc -mcpu=cortex-m0plus -mthumb -std=c11 -Os -ffreestanding -fstack-usage \
               -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror \
               -Isrc -Iports/stm32 -isystem deps/device/Include -isystem deps/core/CMSIS/Core/Include \

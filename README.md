@@ -4,7 +4,7 @@
 
 Portable embedded C driver for the Texas Instruments DRV8874 single H-bridge motor driver.
 
-**Status: imported development baseline (core API 9.0). Not a validated release.**
+**Status: development baseline (core API 9.0). Not a validated release.**
 
 The project targets all three DRV8874 hardware control modes with an MCU-independent, non-blocking core and separate platform adapters.
 
@@ -32,7 +32,7 @@ The PMODE and IMODE hardware configuration must match the selected control mode 
 - STM32G030 register-level adapter with GPIO/PWM endpoint configuration and timer ownership policies.
 - Standalone host unit-test source with a fake hardware port.
 
-The baseline was imported from an existing internal driver implementation; the source organization and documentation now follow the DRV8701 library conventions without changing the core operation. Some policies and comments reflect that implementation's original integration constraints. Hardware current regulation is not implemented by software PWM, and the optional current-read callback is not a complete IPROPI acquisition or calibration implementation.
+The baseline was imported from an existing internal driver implementation; the source organization and documentation now follow the DRV8701 library conventions followed by documented functional and verification increments. Some policies and comments reflect that implementation's original integration constraints. Hardware current regulation is not implemented by software PWM, and the optional current-read callback is not a complete IPROPI acquisition or calibration implementation.
 
 ## Repository layout
 
@@ -148,3 +148,7 @@ Guarded startup requires explicit ACK before the core accepts wake, even when in
 ## API 9.0 stabilization
 
 Guarded fault counts are coalesced per successful ACK epoch, not physical pulse counts. Qualified IPROPI reads check guard evidence before acquisition, after successful acquisition and before publication; an event may still occur immediately after the final check. Initialization diagnostics expose sticky `init_output_uncertain`. STM32 PWM requires whole-timer exclusive ownership; the former EXTERNAL runtime policy is rejected. Rebuild consumers for the new instance/diagnostic fields and migrate timer bindings. See [release audit](docs/RELEASE_AUDIT.md). No release tag or hardware qualification.
+
+## Integration and release evidence
+
+See [STM32G030 PH/EN example](examples/stm32g030_ph_en/README.md) for explicit startup, ACK, wake, owner service and manual recovery. The example uses board-supplied descriptors and does not configure or assume actual pins. [Resource and stack analysis](docs/RESOURCE_ANALYSIS.md) records measured API 9.0 target resources and conditional source-call-path estimates. Release remains blocked on hardware evidence and license selection.
