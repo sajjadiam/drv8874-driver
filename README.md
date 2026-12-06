@@ -152,3 +152,7 @@ Guarded fault counts are coalesced per successful ACK epoch, not physical pulse 
 ## Integration and release evidence
 
 See [STM32G030 PH/EN example](examples/stm32g030_ph_en/README.md) for explicit startup, ACK, wake, owner service and manual recovery. The example uses board-supplied descriptors and does not configure or assume actual pins. [Resource and stack analysis](docs/RESOURCE_ANALYSIS.md) records measured API 9.0 target resources and conditional source-call-path estimates. Release remains blocked on hardware evidence and license selection.
+
+## Hardware validation
+
+[Hardware validation protocol](docs/HARDWARE_VALIDATION.md) and [results template](docs/HIL_RESULTS_TEMPLATE.csv) define real-board test prerequisites, acceptance and evidence. No physical tests have been executed. All software workflows passed on ce15795708aa7489d1f72f2a694f0d800e04b34a (65 core scenarios and 12 register/integration groups per compiler, ARM object compile and GCC analyzer).

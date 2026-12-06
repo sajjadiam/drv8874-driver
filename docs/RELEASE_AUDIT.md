@@ -57,3 +57,7 @@ API 9.0 adds instance and diagnostic fields and changes external timer compatibi
 ## Stabilization pass 3
 
 API 9.0 revision 9547835093f5da665f2ae6517b0be22652416890 passed host run 47645751476 (65 scenarios per compiler), STM32 run 47645751447 (11 groups per compiler, ARM objects), and GCC analyzer run 47645751481. RC03–RC06 software regression evidence is now verified on that revision. See [resource analysis](RESOURCE_ANALYSIS.md) and [integration example](../examples/stm32g030_ph_en/README.md). The new example and integration mock are pending exact-revision CI. No release tag: RC02, RC07–RC09, linked-firmware stack validation and license remain open.
+
+## Stabilization pass 4 — hardware validation plan
+
+Revision ce15795708aa7489d1f72f2a694f0d800e04b34a: host 47647242237, STM32 47647242190, static analysis 47647242240 all passed (65 core scenarios and 12 register/integration groups per compiler). Added [hardware protocol](HARDWARE_VALIDATION.md) and [result template](HIL_RESULTS_TEMPLATE.csv). RC02, RC07–RC09 and linked stack remain open until applicable measurements and review. No physical testing or license selection; no release tag. API unchanged.
