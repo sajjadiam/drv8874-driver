@@ -168,6 +168,37 @@ static void test_exti_binding(void)
     assert(drv8874_stm32g0_port_init(&adapter, &cfg, &port) == DRV8874_RESULT_INVALID_ARGUMENT);
 }
 
+/* Forced update is a timer-wide operation: shared/external bindings are rejected. */
+static void test_exclusive_timer(void)
+{
+    drv8874_stm32g0_config_t cfg = fixture(TIM3);
+    drv8874_stm32g0_adapter_t adapter = {0};
+    drv8874_port_t port = {0};
+    cfg.inputs[0].resource.pwm.runtime_policy = DRV8874_STM32G0_PWM_RUNTIME_EXTERNAL;
+    assert(drv8874_stm32g0_port_init(&adapter, &cfg, &port) == DRV8874_RESULT_INVALID_ARGUMENT);
+    cfg = fixture(TIM3);
+    TIM3->CCER = TIM_CCER_CC2E;
+    assert(drv8874_stm32g0_port_init(&adapter, &cfg, &port) == DRV8874_RESULT_INVALID_ARGUMENT);
+    cfg = fixture(TIM3);
+    TIM3->DIER = 1U;
+    assert(drv8874_stm32g0_port_init(&adapter, &cfg, &port) == DRV8874_RESULT_INVALID_ARGUMENT);
+    assert(gpio.BSRR == 0U && port.apply_inputs == NULL);
+}
+
+/* Deliberate violation of the immutable-binding contract exercises defensive error propagation. */
+static void test_invalid_runtime_channel(void)
+{
+    drv8874_stm32g0_config_t cfg = fixture(TIM3);
+    drv8874_stm32g0_adapter_t adapter = {0};
+    drv8874_port_t port = {0};
+    assert(drv8874_stm32g0_port_init(&adapter, &cfg, &port) == DRV8874_RESULT_OK);
+    cfg.inputs[0].resource.pwm.channel = DRV8874_STM32G0_TIM_CHANNEL_COUNT;
+    assert(port.set_sleep(port.context, false) == DRV8874_PORT_ERROR);
+    assert(gpio.BSRR == (4U << 16U));
+    assert(port.set_sleep(port.context, true) == DRV8874_PORT_ERROR);
+    assert(gpio.BSRR == (4U << 16U));
+}
+
 int main(void)
 {
     test_binding();
@@ -179,6 +210,8 @@ int main(void)
     test_pair();
     test_exti_guard();
     test_exti_binding();
-    puts("PASS: STM32 register checks (9 groups)");
+    test_exclusive_timer();
+    test_invalid_runtime_channel();
+    puts("PASS: STM32 register checks (11 groups)");
     return 0;
 }

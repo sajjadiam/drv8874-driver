@@ -21,3 +21,35 @@ Reviewed lifecycle init/wake/service/sleep; commands drive/brake/coast/set_half_
 No release tag issued. New CI adds GCC analyzer and target ABI symbol sizes plus compiler per-function stack reports. Stack frames alone are not worst-case stack: call graph, indirect callbacks, library helpers and interrupt nesting must be accounted for. Static analysis is not proof of freedom from defects.
 
 Release gate: pass exact revision host/target/analyzer; review and disposition open issues; provide integration example and board bench protocol; establish license with owner; qualify actual hardware before claiming deployment readiness. No physical testing performed.
+
+## Stabilization pass 2
+
+Baseline a74aa94e6b7a6e549a8b1d35c583d1f4357eb396. Host run 47644654261: 62 scenarios per compiler. STM32 run 47644654281: nine groups per compiler and successful ARM compile. Static analyzer run 47644654418 FAILED on possible NULL compare_register dereference. The revised runtime gate checks the pointer and propagates an error without releasing nSLEEP. No analyzer warning is suppressed.
+
+### Measured baseline resources (ARM GCC 14.2.1, -Os)
+
+| Item | Bytes |
+| --- | ---: |
+| Core text | 4843 |
+| IPROPI text | 428 |
+| STM32 text | 2944 |
+| Total text | 8215 |
+| drv8874_t | 120 |
+| drv8874_config_t | 56 |
+| drv8874_port_t | 40 |
+| adapter | 12 |
+| adapter config | 72 |
+| board descriptor | 48 |
+| IPROPI calibration | 24 |
+| IPROPI sample | 20 |
+
+Largest reported stack frames: validate_board 104, ipropi_convert 80, adapter apply_inputs 64, adapter port_init 56, read_ipropi 48 bytes. Frames exclude transitive calls and interrupts. The above numbers are from 8.1, not the new revision.
+
+### Disposition
+
+- RC03: count at most one observed guarded assertion per explicit ACK epoch (including initial low indication); polling counts sampled rising assertion transitions. This deliberately coalesces distinct edges before ACK. Timestamp is first owner observation, not exact edge. Diagnostic reset does not reopen the epoch.
+- RC04: qualified IPROPI checks pending guard evidence before provider, after successful provider and before publishing a locally converted sample. An edge after the final check remains possible; not a motion-authorization or safety API. Legacy current read is unchanged. Provider still owns physical sample validity.
+- RC05: sticky init_output_uncertain survives failed retries; successful initialization clears it. Failed init remains unpublished; use independent board inhibit if uncertain. No claim of physical state.
+- RC06: reject external PWM runtime policy; require entire timer ownership and reject enabled channels and DIER at binding. Board still owns trigger/clock exclusivity and immutable bindings. Defensive invalid-channel path returns error. No runtime enforcement of every external writer.
+
+API 9.0 adds instance and diagnostic fields and changes external timer compatibility. Three new core scenarios (65 total), two adapter groups (11 total). All new CI results pending. RC02 and RC07–RC09 remain open; hardware qualification, integration example and license outstanding.

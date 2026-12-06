@@ -431,6 +431,22 @@ static drv8874_result_t drv8874_read_fault_level(drv8874_t *driver, bool *fault_
     return DRV8874_RESULT_OK;
 }
 
+/* Count guarded evidence once per explicit ACK epoch; polling counts sampled edges. */
+static void drv8874_note_fault(drv8874_t *driver, uint32_t now_us, bool timed)
+{
+    const bool guarded = (driver->config.port.capabilities & DRV8874_CAP_FAULT_GUARD) != 0U;
+    driver->fault_latched = true;
+    driver->diagnostics.last_error = DRV8874_RESULT_FAULT_ACTIVE;
+    if (guarded && driver->guarded_assertion_reported) {
+        return;
+    }
+    driver->guarded_assertion_reported = guarded;
+    drv8874_increment_saturated(&driver->diagnostics.fault_assertion_count);
+    driver->diagnostics.last_fault_time_us = now_us;
+    driver->diagnostics.last_fault_time_valid = timed;
+    driver->pending_events |= DRV8874_EVENT_FAULT_ASSERTED;
+}
+
 /* Latch new faults, cancel pending deadlines and apply the fault action. */
 static drv8874_result_t drv8874_handle_fault_sample(
     drv8874_t *driver,
@@ -443,12 +459,7 @@ static drv8874_result_t drv8874_handle_fault_sample(
 
     /* Preserve historical fault evidence before attempting any safe output. */
     if (asserted_edge) {
-        driver->fault_latched = true;
-        driver->diagnostics.last_error = DRV8874_RESULT_FAULT_ACTIVE;
-        drv8874_increment_saturated(&driver->diagnostics.fault_assertion_count);
-        driver->diagnostics.last_fault_time_us = now_us;
-        driver->diagnostics.last_fault_time_valid = true;
-        driver->pending_events |= DRV8874_EVENT_FAULT_ASSERTED;
+        drv8874_note_fault(driver, now_us, true);
     }
 
     if (!fault_active) {
@@ -502,13 +513,8 @@ static drv8874_result_t drv8874_consume_fault(drv8874_t *driver, uint32_t now_us
     if (!pending) {
         return DRV8874_RESULT_OK;
     }
-    driver->fault_latched = true;
-    driver->diagnostics.last_error = DRV8874_RESULT_FAULT_ACTIVE;
-    drv8874_increment_saturated(&driver->diagnostics.fault_assertion_count);
-    driver->diagnostics.last_fault_time_us = now_us;
     /* Owner receipt timestamp is not the physical edge timestamp. */
-    driver->diagnostics.last_fault_time_valid = timed;
-    driver->pending_events |= DRV8874_EVENT_FAULT_ASSERTED;
+    drv8874_note_fault(driver, now_us, timed);
     driver->deadline_valid = false;
     driver->next_deadline_us = 0U;
     drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
@@ -546,7 +552,11 @@ drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config)
     if ((config->port.capabilities & DRV8874_CAP_FAULT_GUARD) != 0U) {
         result = drv8874_map_port_result(config->port.force_inhibit(config->port.context));
         if (result != DRV8874_RESULT_OK) {
-            (void)drv8874_apply_safe_action(config, config->fault_action, &effect);
+            fallback_result = drv8874_apply_safe_action(config, config->fault_action, &effect);
+            driver->diagnostics.init_output_uncertain = true;
+            if (fallback_result == DRV8874_RESULT_IO_ERROR) {
+                drv8874_increment_saturated(&driver->diagnostics.io_error_count);
+            }
             drv8874_record_init_failure(driver, result, result == DRV8874_RESULT_IO_ERROR);
             return result;
         }
@@ -556,6 +566,9 @@ drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config)
     if (result != DRV8874_RESULT_OK) {
         fallback_result = drv8874_apply_safe_action(config, config->fault_action, &effect);
         drv8874_record_init_failure(driver, result, result == DRV8874_RESULT_IO_ERROR);
+        if (fallback_result != DRV8874_RESULT_OK) {
+            driver->diagnostics.init_output_uncertain = true;
+        }
         if (fallback_result == DRV8874_RESULT_IO_ERROR) {
             drv8874_increment_saturated(&driver->diagnostics.io_error_count);
         }
@@ -567,7 +580,13 @@ drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config)
             config->port.read_fault(config->port.context, &initial_fault_active)
         );
         if (result != DRV8874_RESULT_OK) {
-            (void)drv8874_apply_safe_action(config, config->fault_action, &effect);
+            fallback_result = drv8874_apply_safe_action(config, config->fault_action, &effect);
+            if (fallback_result != DRV8874_RESULT_OK) {
+                driver->diagnostics.init_output_uncertain = true;
+                if (fallback_result == DRV8874_RESULT_IO_ERROR) {
+                    drv8874_increment_saturated(&driver->diagnostics.io_error_count);
+                }
+            }
             drv8874_record_init_failure(driver, result, result == DRV8874_RESULT_IO_ERROR);
             return result;
         }
@@ -575,6 +594,7 @@ drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config)
         if (initial_fault_active) {
             result = drv8874_apply_safe_action(config, config->fault_action, &effect);
             if (result != DRV8874_RESULT_OK) {
+                driver->diagnostics.init_output_uncertain = true;
                 drv8874_record_init_failure(driver, result, result == DRV8874_RESULT_IO_ERROR);
                 return result;
             }
@@ -593,14 +613,16 @@ drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config)
     driver->fault_latched = initial_fault_active ||
         ((config->port.capabilities & DRV8874_CAP_FAULT_GUARD) != 0U);
     driver->output_uncertain = false;
+    driver->guarded_assertion_reported = false;
+    driver->diagnostics.init_output_uncertain = false;
     driver->pending_events = DRV8874_EVENT_NONE;
     driver->next_deadline_us = 0U;
     driver->deadline_valid = false;
 
     if (initial_fault_active) {
-        driver->diagnostics.last_error = DRV8874_RESULT_FAULT_ACTIVE;
-        drv8874_increment_saturated(&driver->diagnostics.fault_assertion_count);
-        driver->diagnostics.last_fault_time_valid = false;
+        drv8874_note_fault(driver, 0U, false);
+        /* Retain baseline initialization event semantics. */
+        driver->pending_events &= (drv8874_events_t)~DRV8874_EVENT_FAULT_ASSERTED;
     }
 
     /* Publish initialization only after configuration and state have been committed. */
@@ -1332,7 +1354,7 @@ drv8874_result_t drv8874_clear_fault_latch(drv8874_t *driver)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
     bool fault_active;
-    bool new_assertion;
+    uint32_t prior_count;
 
     if (result != DRV8874_RESULT_OK) {
         return result;
@@ -1351,9 +1373,9 @@ drv8874_result_t drv8874_clear_fault_latch(drv8874_t *driver)
             driver->fault_latched = true;
             return result;
         }
-        new_assertion = fault_active && !driver->fault_active;
+        prior_count = driver->diagnostics.fault_assertion_count;
         result = drv8874_handle_fault_sample(driver, fault_active, 0U);
-        if (new_assertion) {
+        if (prior_count != driver->diagnostics.fault_assertion_count) {
             driver->diagnostics.last_fault_time_valid = false;
         }
         if (result != DRV8874_RESULT_OK) {
@@ -1370,6 +1392,7 @@ drv8874_result_t drv8874_clear_fault_latch(drv8874_t *driver)
         }
     }
     driver->fault_latched = false;
+    driver->guarded_assertion_reported = false;
     return DRV8874_RESULT_OK;
 }
 
@@ -1385,7 +1408,9 @@ drv8874_result_t drv8874_reset_diagnostics(drv8874_t *driver)
     if (result != DRV8874_RESULT_OK) {
         return result;
     }
+    const bool uncertain = driver->diagnostics.init_output_uncertain;
     driver->diagnostics = cleared;
+    driver->diagnostics.init_output_uncertain = uncertain;
     return DRV8874_RESULT_OK;
 }
 
@@ -1489,6 +1514,7 @@ drv8874_result_t drv8874_read_ipropi(
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
     drv8874_ipropi_raw_t raw = {0};
+    drv8874_ipropi_sample_t value;
 
     if (result != DRV8874_RESULT_OK) {
         return result;
@@ -1498,6 +1524,10 @@ drv8874_result_t drv8874_read_ipropi(
     }
     if ((driver->config.port.capabilities & DRV8874_CAP_IPROPI_RAW) == 0U) {
         return drv8874_record_runtime_error(driver, DRV8874_RESULT_UNSUPPORTED);
+    }
+    result = drv8874_consume_fault(driver, now_us, true);
+    if (result != DRV8874_RESULT_OK) {
+        return result;
     }
     if (driver->fault_active || driver->fault_latched || driver->output_uncertain) {
         return drv8874_record_runtime_error(driver, DRV8874_RESULT_FAULT_ACTIVE);
@@ -1513,13 +1543,22 @@ drv8874_result_t drv8874_read_ipropi(
     if (result != DRV8874_RESULT_OK) {
         return drv8874_record_runtime_error(driver, result);
     }
+    result = drv8874_consume_fault(driver, now_us, true);
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
     if (!drv8874_ipropi_path_matches(driver, raw.path)) {
         return drv8874_record_runtime_error(driver, DRV8874_RESULT_SAMPLE_INVALID);
     }
-    result = drv8874_map_ipropi_status(drv8874_ipropi_convert(cal, &raw, now_us, sample));
+    result = drv8874_map_ipropi_status(drv8874_ipropi_convert(cal, &raw, now_us, &value));
     if (result != DRV8874_RESULT_OK) {
         return drv8874_record_runtime_error(driver, result);
     }
+    result = drv8874_consume_fault(driver, now_us, true);
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
+    *sample = value;
     return DRV8874_RESULT_OK;
 }
 

@@ -43,7 +43,7 @@ typedef enum {
 
 /** @brief Runtime ownership policy for a PWM endpoint. */
 typedef enum {
-    /** Timer/channel runtime enable is owned outside this adapter. */
+    /** Reserved legacy policy; rejected because forced UG requires exclusive timer ownership. */
     DRV8874_STM32G0_PWM_RUNTIME_EXTERNAL = 0,
     /** Adapter exclusively gates the selected motor PWM timer/channel at runtime. */
     DRV8874_STM32G0_PWM_RUNTIME_GATED_EXCLUSIVE,
@@ -69,6 +69,8 @@ typedef struct {
  * @brief Timer resource descriptor for a PWM input endpoint.
  * @note Requires edge-aligned up-counting, active-high PWM mode 1 and preload.
  * The configured period must match ARR+1 at binding time.
+ * Only GATED_EXCLUSIVE is supported: the entire timer, all channels and update
+ * events must belong to this adapter. No IRQ, DMA, trigger or other consumers.
  */
 typedef struct {
     TIM_TypeDef *timer; /**< STM32 timer peripheral instance. */

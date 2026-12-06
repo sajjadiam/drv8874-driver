@@ -21,6 +21,7 @@ typedef struct {
     bool fail_inhibit;
     bool fail_take;
     bool edge_on_rearm;
+    bool edge_on_raw;
     bool partial_write;
     bool reject_inputs;
     unsigned input_calls;
@@ -102,6 +103,11 @@ static drv8874_port_result_t fake_raw(void *context, drv8874_ipropi_raw_t *raw)
 {
     fake_port_t *port = context;
     port->raw_reads++;
+    if (port->edge_on_raw) {
+        port->pending_edge = true;
+        port->inhibited = true;
+        port->sleeping = true;
+    }
     *raw = port->raw;
     return port->raw_result;
 }
@@ -1758,6 +1764,79 @@ static void test_guarded_startup_error(void)
     assert(drv8874_wake(&driver, 0U) == DRV8874_RESULT_NOT_INITIALIZED);
 }
 
+/* A mailbox and a subsequent live sample describe one guarded ACK epoch. */
+static void test_guarded_fault_epoch(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    const drv8874_config_t cfg = guarded_config(&port);
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    wake_ready(&driver);
+    fake_capture_edge(&port);
+    port.fault_active = true;
+    assert(drv8874_service(&driver, 3000U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(drv8874_poll_fault(&driver, 3001U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(driver.diagnostics.fault_assertion_count == 1U);
+    assert(driver.diagnostics.last_fault_time_us == 3000U);
+    port.fault_active = false;
+    assert(drv8874_sleep(&driver) == DRV8874_RESULT_OK);
+    assert(drv8874_clear_fault_latch(&driver) == DRV8874_RESULT_OK);
+    fake_capture_edge(&port);
+    assert(drv8874_service(&driver, 4000U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(driver.diagnostics.fault_assertion_count == 2U);
+}
+
+/* Never publish a current record if guard evidence is pending or arrives during acquisition read. */
+static void test_ipropi_guard_race(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = guarded_config(&port);
+    const drv8874_ipropi_calibration_t cal = ipropi_cal();
+    drv8874_ipropi_sample_t sample = {.current_ma = 77U};
+    cfg.port.capabilities |= DRV8874_CAP_IPROPI_RAW;
+    cfg.port.read_ipropi_raw = fake_raw;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    wake_ready(&driver);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 2500U) == DRV8874_RESULT_OK);
+    port.raw = ipropi_raw();
+    port.raw.acquired_us = 2000U;
+    port.edge_on_raw = true;
+    assert(drv8874_read_ipropi(&driver, &cal, 2010U, &sample) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(sample.current_ma == 77U && driver.fault_latched && port.sleeping);
+    assert(port.raw_reads == 1U);
+    assert(drv8874_sleep(&driver) == DRV8874_RESULT_OK);
+    assert(drv8874_clear_fault_latch(&driver) == DRV8874_RESULT_OK);
+    fake_capture_edge(&port);
+    assert(drv8874_read_ipropi(&driver, &cal, 2020U, &sample) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(port.raw_reads == 1U && sample.current_ma == 77U);
+}
+
+/* Failed safe initialization is diagnosable without publishing an instance. */
+static void test_init_uncertainty(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    const drv8874_config_t cfg = ph_en_config(&port);
+    drv8874_diagnostics_t diag;
+    port.fail_sleep = true;
+    port.fail_inputs = true;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_IO_ERROR);
+    assert(driver.signature == 0U);
+    assert(drv8874_get_diagnostics(&driver, &diag) == DRV8874_RESULT_OK);
+    assert(diag.init_output_uncertain);
+    port.fail_sleep = false;
+    port.fail_inputs = false;
+    port.fail_fault_read = true;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_IO_ERROR);
+    assert(drv8874_get_diagnostics(&driver, &diag) == DRV8874_RESULT_OK);
+    assert(diag.init_output_uncertain);
+    port.fail_fault_read = false;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    assert(drv8874_get_diagnostics(&driver, &diag) == DRV8874_RESULT_OK);
+    assert(!diag.init_output_uncertain);
+}
+
 typedef void (*test_fn_t)(void);
 typedef struct {
     const char *name;
@@ -1826,7 +1905,10 @@ static const test_entry_t tests[] = {
     {"board_independent", test_board_independent},
     {"board_limits", test_board_limits},
     {"guarded_startup_ack", test_guarded_startup_ack},
-    {"guarded_startup_error", test_guarded_startup_error}
+    {"guarded_startup_error", test_guarded_startup_error},
+    {"guarded_fault_epoch", test_guarded_fault_epoch},
+    {"ipropi_guard_race", test_ipropi_guard_race},
+    {"init_uncertainty", test_init_uncertainty}
 };
 
 int main(int argc, char **argv)

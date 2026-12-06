@@ -210,8 +210,8 @@ static bool drv8874_stm32g0_endpoint_valid(const drv8874_stm32g0_input_endpoint_
                 (unsigned int)DRV8874_STM32G0_TIM_CHANNEL_COUNT) ||
                (endpoint->resource.pwm.period_ticks == 0U) ||
                (endpoint->resource.pwm.period_ticks > DRV8874_STM32G0_PWM_PERIOD_MAX) ||
-               ((unsigned int)endpoint->resource.pwm.runtime_policy >=
-                (unsigned int)DRV8874_STM32G0_PWM_RUNTIME_POLICY_COUNT)) {
+               (endpoint->resource.pwm.runtime_policy !=
+                DRV8874_STM32G0_PWM_RUNTIME_GATED_EXCLUSIVE)) {
                 return false;
             }
 
@@ -256,7 +256,8 @@ static bool drv8874_stm32g0_gated_endpoint_safe_at_bind(
            (channel_mask != 0U) &&
            (compare_register != NULL) &&
            ((endpoint->resource.pwm.timer->CR1 & TIM_CR1_CEN) == 0U) &&
-           ((endpoint->resource.pwm.timer->CCER & channel_mask) == 0U) &&
+           ((endpoint->resource.pwm.timer->CCER & UINT32_C(0x5555)) == 0U) &&
+           (endpoint->resource.pwm.timer->DIER == 0U) &&
            (*compare_register == 0U);
 }
 
@@ -716,7 +717,7 @@ static bool drv8874_stm32g0_timer_already_handled(
 }
 
 /* Start or stop an exclusively owned PWM timer with zero compare. */
-static void drv8874_stm32g0_set_managed_timer_runtime(
+static bool drv8874_stm32g0_set_managed_timer_runtime(
     const drv8874_stm32g0_config_t *config,
     TIM_TypeDef *timer,
     bool enable
@@ -732,6 +733,9 @@ static void drv8874_stm32g0_set_managed_timer_runtime(
             DRV8874_STM32G0_PWM_RUNTIME_GATED_EXCLUSIVE) &&
            (endpoint->resource.pwm.timer == timer)) {
             volatile uint32_t *compare_register = drv8874_stm32g0_compare_register(endpoint);
+            if (compare_register == NULL) {
+                return false;
+            }
             *compare_register = 0U;
             channel_mask |= drv8874_stm32g0_channel_enable_mask(endpoint->resource.pwm.channel);
         }
@@ -755,10 +759,11 @@ static void drv8874_stm32g0_set_managed_timer_runtime(
         timer->CR1 &= ~TIM_CR1_CEN;
         timer->CNT = 0U;
     }
+    return true;
 }
 
 /* Gate each distinct adapter-owned PWM timer once. */
-static void drv8874_stm32g0_set_all_managed_pwm_runtime(
+static bool drv8874_stm32g0_set_all_managed_pwm_runtime(
     const drv8874_stm32g0_config_t *config,
     bool enable
 )
@@ -771,13 +776,13 @@ static void drv8874_stm32g0_set_all_managed_pwm_runtime(
            (endpoint->resource.pwm.runtime_policy ==
             DRV8874_STM32G0_PWM_RUNTIME_GATED_EXCLUSIVE) &&
            !drv8874_stm32g0_timer_already_handled(config, index, endpoint->resource.pwm.timer)) {
-            drv8874_stm32g0_set_managed_timer_runtime(
-                config,
-                endpoint->resource.pwm.timer,
-                enable
-            );
+            if (!drv8874_stm32g0_set_managed_timer_runtime(
+                    config, endpoint->resource.pwm.timer, enable)) {
+                return false;
+            }
         }
     }
+    return true;
 }
 
 /* Sequence active-low nSLEEP and the managed PWM runtime gate. */
@@ -801,10 +806,15 @@ static drv8874_port_result_t drv8874_stm32g0_set_sleep(void *context, bool sleep
     if (sleep_requested) {
         /* Assert nSLEEP before stopping the managed PWM resource. */
         sleep->port->BSRR = sleep->pin_mask << 16U;
-        drv8874_stm32g0_set_all_managed_pwm_runtime(adapter->config, false);
+        if (!drv8874_stm32g0_set_all_managed_pwm_runtime(adapter->config, false)) {
+            return DRV8874_PORT_ERROR;
+        }
     } else {
         /* Start with zero PWM before releasing nSLEEP. */
-        drv8874_stm32g0_set_all_managed_pwm_runtime(adapter->config, true);
+        if (!drv8874_stm32g0_set_all_managed_pwm_runtime(adapter->config, true)) {
+            sleep->port->BSRR = sleep->pin_mask << 16U;
+            return DRV8874_PORT_ERROR;
+        }
         sleep->port->BSRR = sleep->pin_mask;
     }
 

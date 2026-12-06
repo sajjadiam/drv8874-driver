@@ -253,11 +253,12 @@ typedef struct {
     drv8874_result_t last_error; /**< Most recently recorded driver error/result of interest. */
     uint32_t init_failure_count; /**< Number of failed initialization attempts. */
     uint32_t io_error_count; /**< Number of lower-level port I/O failures. */
-    uint32_t fault_assertion_count; /**< Number of observed physical fault assertions. */
+    uint32_t fault_assertion_count; /**< Polling edges; guarded mode counts at most one observed assertion per ACK epoch. */
     uint32_t recovery_attempt_count; /**< Number of explicit recovery attempts started. */
     uint32_t recovery_success_count; /**< Number of explicit recoveries completed successfully. */
     uint32_t last_fault_time_us; /**< Timestamp of latest observed fault assertion. */
     bool last_fault_time_valid; /**< true when last_fault_time_us contains valid data. */
+    bool init_output_uncertain; /**< Failed init fallback/inhibit; cleared only by successful init. */
 } drv8874_diagnostics_t;
 
 /** @brief Software snapshot of accepted commands and sampled fault state. */
@@ -296,6 +297,7 @@ typedef struct {
     bool fault_active; /**< Latest sampled physical fault condition. */
     bool fault_latched; /**< Historical latch blocking wake/drive until explicit clear. */
     bool output_uncertain; /**< Safe output transaction has not completed successfully. */
+    bool guarded_assertion_reported; /**< Coalesces fault evidence until successful ACK. */
     drv8874_events_t pending_events; /**< Event bitmask waiting for caller consumption. */
     uint32_t next_deadline_us; /**< Wake/recovery deadline in common monotonic time domain. */
     bool deadline_valid; /**< true when next_deadline_us is active. */
@@ -468,6 +470,8 @@ drv8874_result_t drv8874_get_schedule(const drv8874_t *driver, drv8874_schedule_
  * @param[out] diagnostics Caller-owned destination, written on success.
  * @return OK, NULL_ARGUMENT or INVALID_ARGUMENT.
  * @note May be called after a failed initialization to inspect its diagnostics.
+ * init_output_uncertain is sticky across failed retries; use independent board inhibit
+ * if true. A successful init clears it, not evidence of physical shutdown.
  */
 drv8874_result_t drv8874_get_diagnostics(
     const drv8874_t *driver,
@@ -486,7 +490,7 @@ drv8874_result_t drv8874_get_diagnostics(
 drv8874_result_t drv8874_clear_fault_latch(drv8874_t *driver);
 
 /**
- * @brief Clear accumulated diagnostics without altering runtime state or events.
+ * @brief Clear diagnostic counters without altering runtime state, events or initialization uncertainty.
  * @param[in,out] driver Initialized driver instance.
  * @return OK or a validation error.
  */

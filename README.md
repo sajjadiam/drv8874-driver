@@ -4,7 +4,7 @@
 
 Portable embedded C driver for the Texas Instruments DRV8874 single H-bridge motor driver.
 
-**Status: imported development baseline (core API 8.1). Not a validated release.**
+**Status: imported development baseline (core API 9.0). Not a validated release.**
 
 The project targets all three DRV8874 hardware control modes with an MCU-independent, non-blocking core and separate platform adapters.
 
@@ -144,3 +144,7 @@ Enable `exti_fault_guard` only after configuring the dedicated falling-edge EXTI
 ## Stabilization / release gate
 
 Guarded startup requires explicit ACK before the core accepts wake, even when init returns OK. The initialization transaction requests inhibit first. See [release audit](docs/RELEASE_AUDIT.md). Release remains blocked pending verification and hardware integration evidence. No safety certification is claimed.
+
+## API 9.0 stabilization
+
+Guarded fault counts are coalesced per successful ACK epoch, not physical pulse counts. Qualified IPROPI reads check guard evidence before acquisition, after successful acquisition and before publication; an event may still occur immediately after the final check. Initialization diagnostics expose sticky `init_output_uncertain`. STM32 PWM requires whole-timer exclusive ownership; the former EXTERNAL runtime policy is rejected. Rebuild consumers for the new instance/diagnostic fields and migrate timer bindings. See [release audit](docs/RELEASE_AUDIT.md). No release tag or hardware qualification.
