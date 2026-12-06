@@ -1609,6 +1609,125 @@ static void test_ipropi_path_gate(void)
     assert(drv8874_read_ipropi(&driver, &cal, 2020U, &sample) == DRV8874_RESULT_FAULT_ACTIVE);
 }
 
+/* Nominal board envelope for preflight tests. */
+static drv8874_board_t board_fixture(void)
+{
+    const drv8874_board_t board = {
+        .pmode = DRV8874_PMODE_LOW,
+        .imode = DRV8874_IMODE_GND,
+        .current_topology = DRV8874_CURRENT_REGULATE,
+        .vm_min_mv = 4500U,
+        .vm_max_mv = 37000U,
+        .pwm_hz = {20000U, 0U},
+        .peak_output_ma = 4000U,
+        .vref_min_uv = 900000U,
+        .vref_max_uv = 900000U,
+        .resistor_min_mohm = 1000000U,
+        .resistor_max_mohm = 1000000U,
+        .mirror_peak_ua = 1800U
+    };
+    return board;
+}
+
+/* Verify nominal trip and resistor tolerance calculations. */
+static void test_board_nominal(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    const drv8874_config_t cfg = ph_en_config(&port);
+    drv8874_board_t board = board_fixture();
+    drv8874_board_info_t info = {0};
+    assert(drv8874_validate_board(&cfg, &board, &info) == DRV8874_RESULT_OK);
+    assert(info.regulation_requested && info.trip_low_ma == 2000U && info.trip_high_ma == 2000U);
+    board.resistor_min_mohm = 900000U;
+    board.resistor_max_mohm = 1100000U;
+    assert(drv8874_validate_board(&cfg, &board, &info) == DRV8874_RESULT_OK);
+    assert(info.trip_low_ma == 1818U && info.trip_high_ma == 2223U);
+    assert(port.input_calls == 0U && port.sleep_calls == 0U);
+    assert(drv8874_init_checked(&driver, &cfg, &board) == DRV8874_RESULT_OK);
+}
+
+/* Invalid digital declarations must not touch the hardware. */
+static void test_board_digital(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    const drv8874_config_t cfg = ph_en_config(&port);
+    drv8874_board_t board = board_fixture();
+    board.pmode = DRV8874_PMODE_HIGH;
+    assert(drv8874_init_checked(&driver, &cfg, &board) == DRV8874_RESULT_INVALID_ARGUMENT);
+    board = board_fixture();
+    board.imode = DRV8874_IMODE_62K;
+    assert(drv8874_init_checked(&driver, &cfg, &board) == DRV8874_RESULT_INVALID_ARGUMENT);
+    board = board_fixture();
+    board.pwm_hz[0] = 100001U;
+    assert(drv8874_init_checked(&driver, &cfg, &board) == DRV8874_RESULT_INVALID_ARGUMENT);
+    board = board_fixture();
+    board.vm_max_mv = 37001U;
+    assert(drv8874_init_checked(&driver, &cfg, &board) == DRV8874_RESULT_INVALID_ARGUMENT);
+    board = board_fixture();
+    board.pwm_hz[1] = 20000U;
+    assert(drv8874_init_checked(&driver, &cfg, &board) == DRV8874_RESULT_INVALID_ARGUMENT);
+    assert(port.input_calls == 0U && port.sleep_calls == 0U);
+}
+
+/* Strict headroom and grounded topology checks. */
+static void test_board_analog(void)
+{
+    fake_port_t port = {0};
+    drv8874_config_t cfg = ph_en_config(&port);
+    drv8874_board_t board = board_fixture();
+    drv8874_board_info_t info = {.trip_high_ma = 99U};
+    board.current_topology = DRV8874_CURRENT_SENSE_ONLY;
+    board.vref_min_uv = 2000000U;
+    board.vref_max_uv = 2000000U;
+    board.sense_margin_uv = 200000U;
+    assert(drv8874_validate_board(&cfg, &board, &info) == DRV8874_RESULT_INVALID_ARGUMENT);
+    assert(info.trip_high_ma == 99U);
+    board.sense_margin_uv = 199999U;
+    assert(drv8874_validate_board(&cfg, &board, &info) == DRV8874_RESULT_OK);
+    assert(!info.regulation_requested && info.trip_high_ma == 0U);
+    board.current_topology = DRV8874_CURRENT_GROUNDED;
+    board.resistor_min_mohm = 0U;
+    board.resistor_max_mohm = 0U;
+    assert(drv8874_validate_board(&cfg, &board, &info) == DRV8874_RESULT_OK);
+    cfg.port.capabilities |= DRV8874_CAP_IPROPI_RAW;
+    cfg.port.read_ipropi_raw = fake_raw;
+    assert(drv8874_validate_board(&cfg, &board, &info) == DRV8874_RESULT_INVALID_ARGUMENT);
+}
+
+/* Independent mode cannot request integrated current regulation. */
+static void test_board_independent(void)
+{
+    fake_port_t port = {0};
+    drv8874_config_t cfg = ph_en_config(&port);
+    drv8874_board_t board = board_fixture();
+    drv8874_board_info_t info = {0};
+    cfg.control_mode = DRV8874_CONTROL_INDEPENDENT;
+    board.pmode = DRV8874_PMODE_HIZ;
+    assert(drv8874_validate_board(&cfg, &board, &info) == DRV8874_RESULT_UNSUPPORTED);
+}
+
+/* Reject out-of-envelope current and reference values. */
+static void test_board_limits(void)
+{
+    fake_port_t port = {0};
+    const drv8874_config_t cfg = ph_en_config(&port);
+    drv8874_board_t board = board_fixture();
+    drv8874_board_info_t info = {0};
+    board.peak_output_ma = 1999U;
+    assert(drv8874_validate_board(&cfg, &board, &info) == DRV8874_RESULT_INVALID_ARGUMENT);
+    board = board_fixture();
+    board.vref_max_uv = 3600001U;
+    assert(drv8874_validate_board(&cfg, &board, &info) == DRV8874_RESULT_INVALID_ARGUMENT);
+    board = board_fixture();
+    board.mirror_peak_ua = 3001U;
+    assert(drv8874_validate_board(&cfg, &board, &info) == DRV8874_RESULT_INVALID_ARGUMENT);
+    board = board_fixture();
+    board.mirror_peak_ua = 899U;
+    assert(drv8874_validate_board(&cfg, &board, &info) == DRV8874_RESULT_INVALID_ARGUMENT);
+}
+
 typedef void (*test_fn_t)(void);
 typedef struct {
     const char *name;
@@ -1670,7 +1789,12 @@ static const test_entry_t tests[] = {
     {"ipropi_range", test_ipropi_range},
     {"ipropi_sweep", test_ipropi_sweep},
     {"ipropi_provider", test_ipropi_provider},
-    {"ipropi_path_gate", test_ipropi_path_gate}
+    {"ipropi_path_gate", test_ipropi_path_gate},
+    {"board_nominal", test_board_nominal},
+    {"board_digital", test_board_digital},
+    {"board_analog", test_board_analog},
+    {"board_independent", test_board_independent},
+    {"board_limits", test_board_limits}
 };
 
 int main(int argc, char **argv)

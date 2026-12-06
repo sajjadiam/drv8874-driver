@@ -83,3 +83,7 @@ A01–A03 changes are documented in [LIFECYCLE_HARDENING.md](LIFECYCLE_HARDENING
 ## A09 increment
 
 [IPROPI measurement](IPROPI_MEASUREMENT.md) adds a pure fixed-point converter, calibrated direct ADC transfer, optional coherent raw record provider, freshness/path/clipping checks and seven regression scenarios. Host verification is pending. Actual ADC/PWM synchronization, current mirror calibration, clamp margins and analog validation remain board work. A10/A11 remain open.
+
+## A10 increment
+
+[Board configuration](BOARD_CONFIGURATION.md) adds declared strap, supply, PWM and analog topology preflight with nominal trip estimates. Physical qualification remains open; five additional host scenarios pending CI. A11 remains open.

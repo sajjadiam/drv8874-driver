@@ -206,6 +206,48 @@ typedef struct {
     uint32_t recovery_delay_us; /**< Explicit recovery delay, in microseconds. */
 } drv8874_config_t;
 
+/** @brief Physical PMODE strap as declared by the board designer. */
+typedef enum {
+    DRV8874_PMODE_UNSPECIFIED = 0,
+    DRV8874_PMODE_LOW,
+    DRV8874_PMODE_HIGH,
+    DRV8874_PMODE_HIZ,
+    DRV8874_PMODE_COUNT
+} drv8874_pmode_t;
+
+/** @brief Intended current-sense circuit topology. */
+typedef enum {
+    DRV8874_CURRENT_UNSPECIFIED = 0,
+    DRV8874_CURRENT_GROUNDED, /**< IPROPI tied to GND; no IPROPI feedback. */
+    DRV8874_CURRENT_SENSE_ONLY, /**< Resistor with headroom below VREF over declared range. */
+    DRV8874_CURRENT_REGULATE, /**< Resistor and VREF used for internal chopping. */
+    DRV8874_CURRENT_TOPOLOGY_COUNT
+} drv8874_current_topology_t;
+
+/** @brief Declared board design envelope; values are not hardware readback. */
+typedef struct {
+    drv8874_pmode_t pmode; /**< Physical fixed strap. */
+    drv8874_imode_t imode; /**< Physical fixed strap. */
+    drv8874_current_topology_t current_topology; /**< Intended analog topology. */
+    uint32_t vm_min_mv; /**< Minimum operating VM, including supply tolerance. */
+    uint32_t vm_max_mv; /**< Maximum operating VM, including regenerative rise. */
+    uint32_t pwm_hz[DRV8874_INPUT_COUNT]; /**< Actual frequency per PWM-capable input, else zero. */
+    uint32_t peak_output_ma; /**< Declared maximum per-output peak, not continuous rating. */
+    uint32_t vref_min_uv; /**< Minimum VREF including tolerance, strictly positive by policy. */
+    uint32_t vref_max_uv; /**< Maximum VREF including tolerance. */
+    uint32_t resistor_min_mohm; /**< Minimum effective RIPROPI; zero only if grounded. */
+    uint32_t resistor_max_mohm; /**< Maximum effective RIPROPI; zero only if grounded. */
+    uint32_t mirror_peak_ua; /**< Board-bounded maximum IPROPI current, including errors and sums. */
+    uint32_t sense_margin_uv; /**< Additional headroom for sense-only, including transients/errors. */
+} drv8874_board_t;
+
+/** @brief Derived design checks; nominal-gain estimates, not guaranteed electrical limits. */
+typedef struct {
+    bool regulation_requested; /**< Internal chopping intended by topology. */
+    uint32_t trip_low_ma; /**< Floor estimate at VREF min/R max with typical mirror gain. */
+    uint32_t trip_high_ma; /**< Ceiling estimate at VREF max/R min with typical mirror gain. */
+} drv8874_board_info_t;
+
 /** @brief Accumulated diagnostics; counters saturate at UINT32_MAX. */
 typedef struct {
     drv8874_result_t last_error; /**< Most recently recorded driver error/result of interest. */
@@ -486,6 +528,34 @@ drv8874_result_t drv8874_read_ipropi(
     const drv8874_ipropi_calibration_t *cal,
     uint32_t now_us,
     drv8874_ipropi_sample_t *sample
+);
+
+/**
+ * @brief Validate declared board envelope and portable configuration without hardware access.
+ * @param[in] config Portable driver configuration.
+ * @param[in] board Board design envelope matching schematic and measured clock.
+ * @param[out] info Derived estimates, written only on success.
+ * @return OK or validation/capability error.
+ * @note Checks nominal design consistency only; not a substitute for electrical qualification.
+ */
+drv8874_result_t drv8874_validate_board(
+    const drv8874_config_t *config,
+    const drv8874_board_t *board,
+    drv8874_board_info_t *info
+);
+
+/**
+ * @brief Validate board design before invoking the existing initialization transaction.
+ * @param[in,out] driver Caller-owned instance.
+ * @param[in] config Portable configuration.
+ * @param[in] board Board design envelope; not retained after validation.
+ * @return Board validation error or drv8874_init result.
+ * @note Preflight failures do not touch the instance or hardware. Legacy init remains available.
+ */
+drv8874_result_t drv8874_init_checked(
+    drv8874_t *driver,
+    const drv8874_config_t *config,
+    const drv8874_board_t *board
 );
 
 #ifdef __cplusplus

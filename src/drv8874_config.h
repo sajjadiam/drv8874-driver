@@ -11,7 +11,7 @@
 /** @brief Portable driver API major version. */
 #define DRV8874_API_VERSION_MAJOR (7U)
 /** @brief Portable driver API minor version. */
-#define DRV8874_API_VERSION_MINOR (0U)
+#define DRV8874_API_VERSION_MINOR (1U)
 /** @brief Maximum normalized duty representing 100.00 percent. */
 #define DRV8874_DUTY_MAX           (10000U)
 /** @brief Zero initializer for a portable driver instance. */

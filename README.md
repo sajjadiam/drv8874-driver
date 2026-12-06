@@ -4,7 +4,7 @@
 
 Portable embedded C driver for the Texas Instruments DRV8874 single H-bridge motor driver.
 
-**Status: imported development baseline (core API 7.0). Not a validated release.**
+**Status: imported development baseline (core API 7.1). Not a validated release.**
 
 The project targets all three DRV8874 hardware control modes with an MCU-independent, non-blocking core and separate platform adapters.
 
@@ -128,3 +128,7 @@ PWM mode defaults to drive/coast. Select `config.pwm_mode = DRV8874_PWM_DRIVE_BR
 ## API 7.0 current measurement
 
 The optional `DRV8874_CAP_IPROPI_RAW` provider publishes timestamped, coherent ADC records. `drv8874_read_ipropi()` validates the path, age, settling and saturation, then converts to milliamps using board calibration. Compile `src/drv8874_ipropi.c` with the core. Legacy `drv8874_read_current_ma()` remains available with provider-defined quality. See [IPROPI measurement](docs/IPROPI_MEASUREMENT.md). The STM32 adapter forwards an acquisition callback; it does not configure ADC/DMA or establish physical sampling validity. Rebuild consumers for the new port/adapter layout.
+
+## API 7.1 board preflight
+
+Optional `drv8874_validate_board()` and `drv8874_init_checked()` validate a declared hardware envelope before accessing the port. They do not measure actual straps, supply, clock or analog voltages. See [board configuration](docs/BOARD_CONFIGURATION.md).

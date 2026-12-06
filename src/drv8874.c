@@ -1511,3 +1511,130 @@ drv8874_result_t drv8874_read_ipropi(
     }
     return DRV8874_RESULT_OK;
 }
+
+/* Validate the declared strap against the control mode and clock capabilities. */
+static bool drv8874_board_digital_valid(
+    const drv8874_config_t *config,
+    const drv8874_board_t *board
+)
+{
+    const drv8874_pmode_t expected[] = {
+        DRV8874_PMODE_LOW, DRV8874_PMODE_HIGH, DRV8874_PMODE_HIZ
+    };
+    if (board->pmode != expected[config->control_mode] || board->imode != config->imode ||
+        board->vm_min_mv < 4500U || board->vm_max_mv > 37000U ||
+        board->vm_min_mv > board->vm_max_mv ||
+        board->peak_output_ma == 0U || board->peak_output_ma > 6000U) {
+        return false;
+    }
+    const drv8874_capabilities_t caps = config->port.capabilities;
+    return board->pwm_hz[0] <= DRV8874_PWM_MAX_HZ &&
+           board->pwm_hz[1] <= DRV8874_PWM_MAX_HZ &&
+           ((board->pwm_hz[0] != 0U) == ((caps & DRV8874_CAP_PWM_IN1) != 0U)) &&
+           ((board->pwm_hz[1] != 0U) == ((caps & DRV8874_CAP_PWM_IN2) != 0U)) &&
+           ((caps & DRV8874_CAP_PWM_PAIR) == 0U ||
+            (board->pwm_hz[0] != 0U && board->pwm_hz[0] == board->pwm_hz[1]));
+}
+
+/* Check declared analog envelope against TI recommended operating conditions. */
+static bool drv8874_board_analog_valid(const drv8874_board_t *board)
+{
+    return board->current_topology > DRV8874_CURRENT_UNSPECIFIED &&
+           board->current_topology < DRV8874_CURRENT_TOPOLOGY_COUNT &&
+           board->vref_min_uv > 0U && board->vref_min_uv <= board->vref_max_uv &&
+           board->vref_max_uv <= 3600000U && board->mirror_peak_ua > 0U &&
+           board->mirror_peak_ua <= 3000U && board->sense_margin_uv <= 3600000U;
+}
+
+/* Validate the resistor circuit and compute nominal-gain trip estimates. */
+static drv8874_result_t drv8874_board_resistor(
+    const drv8874_config_t *config,
+    const drv8874_board_t *board,
+    drv8874_board_info_t *info
+)
+{
+    if (board->resistor_min_mohm == 0U ||
+        board->resistor_min_mohm > board->resistor_max_mohm ||
+        board->resistor_max_mohm > 10000000U) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+    if (board->current_topology == DRV8874_CURRENT_SENSE_ONLY) {
+        /* uA*mOhm/1000 = uV; keep exact cross-products for strict headroom. */
+        const uint64_t voltage = (uint64_t)board->mirror_peak_ua * board->resistor_max_mohm +
+            (uint64_t)board->sense_margin_uv * 1000U;
+        return voltage < (uint64_t)board->vref_min_uv * 1000U ?
+            DRV8874_RESULT_OK : DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+    if (config->control_mode == DRV8874_CONTROL_INDEPENDENT) {
+        return DRV8874_RESULT_UNSUPPORTED;
+    }
+    /* Reject a nominal trip beyond the device/declared peak or IPROPI current rating. */
+    const uint64_t lo_den = (uint64_t)board->resistor_max_mohm * DRV8874_IPROPI_NOMINAL_NA_PER_A;
+    const uint64_t hi_den = (uint64_t)board->resistor_min_mohm * DRV8874_IPROPI_NOMINAL_NA_PER_A;
+    const uint64_t low = (uint64_t)board->vref_min_uv * UINT64_C(1000000000) / lo_den;
+    const uint64_t high = ((uint64_t)board->vref_max_uv * UINT64_C(1000000000) +
+                           hi_den - 1U) / hi_den;
+    if (low == 0U || high > board->peak_output_ma ||
+        (uint64_t)board->vref_max_uv * 1000U >
+            (uint64_t)board->mirror_peak_ua * board->resistor_min_mohm) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+    info->regulation_requested = true;
+    info->trip_low_ma = (uint32_t)low;
+    info->trip_high_ma = (uint32_t)high;
+    return DRV8874_RESULT_OK;
+}
+
+/* =========================================================================
+ * API 22: drv8874_validate_board
+ * ========================================================================= */
+
+drv8874_result_t drv8874_validate_board(
+    const drv8874_config_t *config,
+    const drv8874_board_t *board,
+    drv8874_board_info_t *info
+)
+{
+    drv8874_board_info_t value = {0};
+    drv8874_result_t result = drv8874_validate_config(config);
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
+    if (board == NULL || info == NULL) {
+        return DRV8874_RESULT_NULL_ARGUMENT;
+    }
+    if (!drv8874_board_digital_valid(config, board) || !drv8874_board_analog_valid(board)) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+    if (board->current_topology == DRV8874_CURRENT_GROUNDED) {
+        if (board->resistor_min_mohm != 0U || board->resistor_max_mohm != 0U ||
+            (config->port.capabilities & DRV8874_CAP_IPROPI_RAW) != 0U) {
+            return DRV8874_RESULT_INVALID_ARGUMENT;
+        }
+    } else {
+        result = drv8874_board_resistor(config, board, &value);
+        if (result != DRV8874_RESULT_OK) {
+            return result;
+        }
+    }
+    *info = value;
+    return DRV8874_RESULT_OK;
+}
+
+/* =========================================================================
+ * API 23: drv8874_init_checked
+ * ========================================================================= */
+
+drv8874_result_t drv8874_init_checked(
+    drv8874_t *driver,
+    const drv8874_config_t *config,
+    const drv8874_board_t *board
+)
+{
+    drv8874_board_info_t info;
+    if (driver == NULL) {
+        return DRV8874_RESULT_NULL_ARGUMENT;
+    }
+    const drv8874_result_t result = drv8874_validate_board(config, board, &info);
+    return result == DRV8874_RESULT_OK ? drv8874_init(driver, config) : result;
+}
