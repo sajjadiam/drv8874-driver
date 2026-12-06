@@ -63,3 +63,7 @@ Nominal IPROPI mirror ratio for DRV8874 is 450 uA/A (TI 6.5); fixed off-time 25 
 4. A11: adapter and physical waveform verification.
 
 This audit does not change driver source or claim that all findings are confirmed on physical hardware. Keep application motion authorization and mechanical safety outside the device driver.
+
+## Implementation follow-up
+
+A01–A03 changes are documented in [LIFECYCLE_HARDENING.md](LIFECYCLE_HARDENING.md). Source-level fixes and regression tests are implemented; verification is tracked by CI. A04–A11 remain open.

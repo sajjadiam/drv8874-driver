@@ -116,7 +116,9 @@ static void init_clean(drv8874_t *driver, fake_port_t *port)
 /* Advance the fixture through its non-blocking wake deadline. */
 static void wake_ready(drv8874_t *driver)
 {
-    assert(drv8874_wake(driver, 1000U) == DRV8874_RESULT_ACCEPTED);
+    assert(drv8874_wake(driver, 0U) == DRV8874_RESULT_ACCEPTED);
+    assert(drv8874_service(driver, 1000U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(drv8874_service(driver, 1000U) == DRV8874_RESULT_IN_PROGRESS);
     assert(drv8874_service(driver, 1999U) == DRV8874_RESULT_IN_PROGRESS);
     assert(drv8874_service(driver, 2000U) == DRV8874_RESULT_OK);
 }
@@ -221,8 +223,13 @@ static void test_wake_drive_stop(void)
     drv8874_events_t events;
     init_clean(&driver, &port);
 
-    assert(drv8874_wake(&driver, 1000U) == DRV8874_RESULT_ACCEPTED);
+    assert(drv8874_wake(&driver, 0U) == DRV8874_RESULT_ACCEPTED);
+    assert(port.sleeping);
+    assert(drv8874_service(&driver, 999U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(port.sleeping);
+    assert(drv8874_service(&driver, 1000U) == DRV8874_RESULT_IN_PROGRESS);
     assert(!port.sleeping);
+    assert(drv8874_service(&driver, 1000U) == DRV8874_RESULT_IN_PROGRESS);
     assert(drv8874_get_schedule(&driver, &schedule) == DRV8874_RESULT_OK);
     assert(schedule.deadline_valid && schedule.next_deadline_us == 2000U);
     assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 2500U)
@@ -396,7 +403,11 @@ static void test_wake_wraparound(void)
     drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
     drv8874_schedule_t schedule;
     init_clean(&driver, &port);
-    assert(drv8874_wake(&driver, UINT32_MAX - 499U) == DRV8874_RESULT_ACCEPTED);
+    assert(drv8874_wake(&driver, UINT32_MAX - 1499U) == DRV8874_RESULT_ACCEPTED);
+    assert(drv8874_service(&driver, UINT32_MAX - 500U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(port.sleeping);
+    assert(drv8874_service(&driver, UINT32_MAX - 499U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(drv8874_service(&driver, UINT32_MAX - 499U) == DRV8874_RESULT_IN_PROGRESS);
     assert(drv8874_get_schedule(&driver, &schedule) == DRV8874_RESULT_OK);
     assert(schedule.deadline_valid && schedule.next_deadline_us == 500U);
     assert(drv8874_service(&driver, 499U) == DRV8874_RESULT_IN_PROGRESS);
@@ -533,13 +544,16 @@ static void test_wake_sleep_callback_error(void)
     drv8874_events_t events;
     init_clean(&driver, &port);
     port.fail_sleep = true;
-    assert(drv8874_wake(&driver, 1000U) == DRV8874_RESULT_IO_ERROR);
-    assert(driver.runtime_state == DRV8874_STATE_SLEEPING);
+    assert(drv8874_wake(&driver, 0U) == DRV8874_RESULT_ACCEPTED);
+    assert(drv8874_service(&driver, 1000U) == DRV8874_RESULT_IO_ERROR);
+    assert(driver.runtime_state == DRV8874_STATE_FAULT && driver.fault_latched);
     assert(drv8874_get_schedule(&driver, &schedule) == DRV8874_RESULT_OK);
     assert(!schedule.deadline_valid && port.sleeping);
     assert(drv8874_peek_events(&driver, &events) == DRV8874_RESULT_OK);
     assert((events & DRV8874_EVENT_IO_ERROR) != 0U);
     port.fail_sleep = false;
+    assert(drv8874_sleep(&driver) == DRV8874_RESULT_OK);
+    assert(drv8874_clear_fault_latch(&driver) == DRV8874_RESULT_OK);
     assert(drv8874_wake(&driver, 2000U) == DRV8874_RESULT_ACCEPTED);
     assert(drv8874_sleep(&driver) == DRV8874_RESULT_OK);
     assert(drv8874_service(&driver, 3000U) == DRV8874_RESULT_OK);
@@ -679,13 +693,21 @@ static void test_zero_deadline(void)
     drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
     drv8874_config_t cfg = ph_en_config(&port);
     cfg.wake_delay_us = 0U;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_INVALID_ARGUMENT);
+    cfg.wake_delay_us = 999U;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_INVALID_ARGUMENT);
+    cfg.wake_delay_us = DRV8874_WAKE_MIN_US;
     assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
-    assert(drv8874_wake(&driver, 1000U) == DRV8874_RESULT_ACCEPTED);
-    assert(drv8874_service(&driver, 1000U) == DRV8874_RESULT_OK);
+    assert(drv8874_wake(&driver, UINT32_MAX - 1999U) == DRV8874_RESULT_ACCEPTED);
+    assert(drv8874_service(&driver, UINT32_MAX - 999U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(drv8874_service(&driver, UINT32_MAX - 999U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(driver.deadline_valid && driver.next_deadline_us == 0U);
+    assert(drv8874_service(&driver, UINT32_MAX) == DRV8874_RESULT_IN_PROGRESS);
+    assert(drv8874_service(&driver, 0U) == DRV8874_RESULT_OK);
     assert(driver.runtime_state == DRV8874_STATE_IDLE_BRAKE);
     assert(drv8874_sleep(&driver) == DRV8874_RESULT_OK);
     check_sleep_safe(&driver, &port);
-    assert(drv8874_request_recovery(&driver, 1001U)
+    assert(drv8874_request_recovery(&driver, 1U)
            == DRV8874_RESULT_INVALID_STATE);
 }
 
@@ -860,6 +882,101 @@ static void test_recovery_rejects_active_fault(void)
     assert(port.sleeping);
 }
 
+/* A valid always-awake configuration cannot dereference a missing nSLEEP callback. */
+static void test_sleep_without_capability(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = ph_en_config(&port);
+    unsigned int input_calls;
+    cfg.port.capabilities &= (drv8874_capabilities_t)~DRV8874_CAP_SLEEP_CONTROL;
+    cfg.port.set_sleep = NULL;
+    cfg.initial_action = DRV8874_SAFE_BRAKE;
+    cfg.fault_action = DRV8874_SAFE_BRAKE;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    input_calls = port.input_calls;
+    assert(drv8874_sleep(&driver) == DRV8874_RESULT_UNSUPPORTED);
+    assert(port.input_calls == input_calls && port.sleep_calls == 0U);
+    assert(driver.runtime_state == DRV8874_STATE_IDLE_BRAKE);
+}
+
+/* Anchor the high guard after release, not to the pre-callback timestamp. */
+static void test_wake_delayed_anchor(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    init_clean(&driver, &port);
+    assert(drv8874_wake(&driver, 100U) == DRV8874_RESULT_ACCEPTED);
+    assert(drv8874_service(&driver, 1099U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(port.sleeping);
+    assert(drv8874_service(&driver, 2000U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(!port.sleeping);
+    assert(drv8874_service(&driver, 2500U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(driver.next_deadline_us == 3500U);
+    assert(drv8874_service(&driver, 3499U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(drv8874_service(&driver, 3500U) == DRV8874_RESULT_OK);
+    assert(drv8874_sleep(&driver) == DRV8874_RESULT_OK);
+    assert(drv8874_wake(&driver, 3501U) == DRV8874_RESULT_ACCEPTED);
+    assert(drv8874_service(&driver, 4500U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(port.sleeping);
+    assert(drv8874_sleep(&driver) == DRV8874_RESULT_OK);
+    assert(drv8874_service(&driver, 4501U) == DRV8874_RESULT_OK);
+    assert(port.sleeping);
+}
+
+/* A fault first observed at the wake deadline must not publish readiness. */
+static void test_wake_fault_sample(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    init_clean(&driver, &port);
+    assert(drv8874_wake(&driver, 0U) == DRV8874_RESULT_ACCEPTED);
+    assert(drv8874_service(&driver, 1000U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(drv8874_service(&driver, 1000U) == DRV8874_RESULT_IN_PROGRESS);
+    port.fault_active = true;
+    assert(drv8874_service(&driver, 2000U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(driver.runtime_state == DRV8874_STATE_FAULT && driver.fault_latched);
+    assert(!driver.deadline_valid && port.sleeping);
+    assert((driver.pending_events & DRV8874_EVENT_WAKE_COMPLETED) == 0U);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 1000U) ==
+           DRV8874_RESULT_FAULT_ACTIVE);
+}
+
+/* An unreadable nFAULT at wake completion must keep the driver inhibited. */
+static void test_wake_fault_read_error(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    init_clean(&driver, &port);
+    assert(drv8874_wake(&driver, 0U) == DRV8874_RESULT_ACCEPTED);
+    assert(drv8874_service(&driver, 1000U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(drv8874_service(&driver, 1000U) == DRV8874_RESULT_IN_PROGRESS);
+    port.fail_fault_read = true;
+    assert(drv8874_service(&driver, 2000U) == DRV8874_RESULT_IO_ERROR);
+    assert(driver.runtime_state == DRV8874_STATE_FAULT && driver.fault_latched);
+    assert(!driver.deadline_valid && port.sleeping);
+    assert((driver.pending_events & DRV8874_EVENT_WAKE_COMPLETED) == 0U);
+}
+
+/* Clearing the latch needs a fresh sample, even if the cached level was healthy. */
+static void test_clear_latch_fresh_sample(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    init_clean(&driver, &port);
+    port.fault_active = true;
+    assert(drv8874_clear_fault_latch(&driver) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(driver.fault_active && driver.fault_latched);
+    assert(!driver.diagnostics.last_fault_time_valid);
+    port.fault_active = false;
+    port.fail_fault_read = true;
+    assert(drv8874_clear_fault_latch(&driver) == DRV8874_RESULT_IO_ERROR);
+    assert(driver.fault_latched);
+    port.fail_fault_read = false;
+    assert(drv8874_clear_fault_latch(&driver) == DRV8874_RESULT_OK);
+    assert(!driver.fault_active && !driver.fault_latched && port.sleeping);
+}
+
 typedef void (*test_fn_t)(void);
 typedef struct {
     const char *name;
@@ -891,7 +1008,12 @@ static const test_entry_t tests[] = {
     {"config_modes", test_more_invalid_config_modes},
     {"config_matrix", test_config_validation_matrix},
     {"instance_guards", test_instance_guard_matrix},
-    {"recovery_active_denied", test_recovery_rejects_active_fault}
+    {"recovery_active_denied", test_recovery_rejects_active_fault},
+    {"sleep_no_capability", test_sleep_without_capability},
+    {"wake_delayed_anchor", test_wake_delayed_anchor},
+    {"wake_fault_sample", test_wake_fault_sample},
+    {"wake_fault_read_error", test_wake_fault_read_error},
+    {"clear_latch_fresh_sample", test_clear_latch_fresh_sample}
 };
 
 int main(int argc, char **argv)

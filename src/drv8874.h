@@ -83,6 +83,8 @@ typedef enum {
     DRV8874_STATE_INDEPENDENT, /**< Independent half-bridge command active. */
     DRV8874_STATE_FAULT, /**< Fault-safe state with historical latch retained. */
     DRV8874_STATE_RECOVERING, /**< Explicit manual recovery deadline is active. */
+    DRV8874_STATE_WAKE_GUARD, /**< nSLEEP held low until the sleep-entry guard expires. */
+    DRV8874_STATE_WAKE_ANCHOR, /**< nSLEEP released; next service anchors the wake guard. */
     DRV8874_STATE_COUNT /**< Number of states; not a runtime state. */
 } drv8874_state_t;
 
@@ -138,6 +140,7 @@ typedef struct {
 /**
  * @brief Configuration copied into a driver instance at initialization.
  * @note Both delays must be less than 2^31 microseconds for wrap-safe comparisons.
+ * If nSLEEP control is available, wake_delay_us must be at least DRV8874_WAKE_MIN_US.
  * With sleep-control capability, both safe actions must be DRV8874_SAFE_SLEEP.
  */
 typedef struct {
@@ -174,7 +177,7 @@ typedef struct {
 /** @brief Next service deadline in the wrapping uint32_t microsecond timebase. */
 typedef struct {
     bool deadline_valid; /**< true when next_deadline_us must be serviced. */
-    uint32_t next_deadline_us; /**< Monotonic microsecond deadline for wake/recovery. */
+    uint32_t next_deadline_us; /**< Monotonic microsecond deadline for sleep/wake/recovery. */
 } drv8874_schedule_t;
 
 /**
@@ -218,7 +221,9 @@ drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config)
  * @param[in] now_us Current monotonic microsecond tick.
  * @return ACCEPTED when started, or a validation, state, fault or port error.
  * @pre Sleep control is available and neither fault flag is set.
- * @note Completion is reported by service; acceptance is not drive authorization.
+ * @note Acceptance starts the sleep-entry guard; nSLEEP remains low until service releases it.
+ * Service then anchors the wake guard on a fresh timestamp after that release. Continue servicing
+ * exposed deadlines until WAKE_COMPLETED. Acceptance is not drive authorization.
  */
 drv8874_result_t drv8874_wake(drv8874_t *driver, uint32_t now_us);
 
@@ -227,7 +232,10 @@ drv8874_result_t drv8874_wake(drv8874_t *driver, uint32_t now_us);
  * @param[in,out] driver Initialized driver instance.
  * @param[in] now_us Current monotonic microsecond tick, modulo 2^32.
  * @return OK, IN_PROGRESS, FAULT_ACTIVE, or a validation/port error.
- * @note This does not continuously sample nFAULT; recovery samples it at its deadline.
+ * @note Supply a fresh monotonic timestamp on every invocation, sampled after the previous
+ * callback has returned. Use sufficient clock accuracy/resolution or board timing margin.
+ * Manual fault monitoring samples nFAULT at wake completion and recovery; this is not continuous
+ * monitoring. The caller must still deliver runtime fault samples.
  * @note The caller must service deadlines within the wrap-safe half-range.
  */
 drv8874_result_t drv8874_service(drv8874_t *driver, uint32_t now_us);
@@ -235,7 +243,8 @@ drv8874_result_t drv8874_service(drv8874_t *driver, uint32_t now_us);
 /**
  * @brief Apply sleep-safe action and cancel a pending deadline on success.
  * @param[in,out] driver Initialized driver instance.
- * @return OK if sleeping, or a validation, capability or port error.
+ * @return OK if sleep was commanded, or a validation, capability or port error.
+ * @note OK is not proof of completed physical sleep; the next wake enforces the sleep guard.
  * @note Does not clear the historical fault latch.
  */
 drv8874_result_t drv8874_sleep(drv8874_t *driver);
@@ -362,7 +371,9 @@ drv8874_result_t drv8874_get_diagnostics(
  * @brief Clear the historical latch only in SLEEPING with fault inactive.
  * @param[in,out] driver Initialized driver instance.
  * @return OK or a validation, state or fault error.
- * @warning Uses the cached fault sample; does not resample nFAULT or authorize motion.
+ * @note Resamples nFAULT when a fault-read capability is available. A read failure preserves
+ * inhibition. A fresh asserted sample without a supplied timestamp has no valid fault timestamp.
+ * @warning A healthy sample during sleep does not establish health after wake or authorize motion.
  */
 drv8874_result_t drv8874_clear_fault_latch(drv8874_t *driver);
 

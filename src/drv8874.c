@@ -74,7 +74,9 @@ static drv8874_result_t drv8874_validate_config(const drv8874_config_t *config)
     }
 
     /* Deadlines are valid only within half of the uint32_t time domain. */
-    if ((config->wake_delay_us >= UINT32_C(0x80000000)) ||
+    if ((((capabilities & DRV8874_CAP_SLEEP_CONTROL) != 0U) &&
+         (config->wake_delay_us < DRV8874_WAKE_MIN_US)) ||
+       (config->wake_delay_us >= UINT32_C(0x80000000)) ||
        (config->recovery_delay_us >= UINT32_C(0x80000000)) ||
        ((capabilities & ~known_capabilities) != 0U) ||
        (config->port.apply_inputs == NULL)) {
@@ -159,6 +161,8 @@ static drv8874_result_t drv8874_validate_instance(const drv8874_t *driver)
 
     if (driver->deadline_valid !=
        ((driver->runtime_state == DRV8874_STATE_WAKING) ||
+        (driver->runtime_state == DRV8874_STATE_WAKE_GUARD) ||
+        (driver->runtime_state == DRV8874_STATE_WAKE_ANCHOR) ||
         (driver->runtime_state == DRV8874_STATE_RECOVERING))) {
         return DRV8874_RESULT_INVALID_STATE;
     }
@@ -218,6 +222,10 @@ static drv8874_result_t drv8874_apply_safe_action(
 
     switch (action) {
         case DRV8874_SAFE_SLEEP:
+            if (((config->port.capabilities & DRV8874_CAP_SLEEP_CONTROL) == 0U) ||
+                (config->port.set_sleep == NULL)) {
+                return DRV8874_RESULT_UNSUPPORTED;
+            }
             /* Assert sleep before forcing both logical inputs low. */
             effect->state = DRV8874_STATE_SLEEPING;
             sleep_result = drv8874_map_port_result(
@@ -496,17 +504,10 @@ drv8874_result_t drv8874_wake(drv8874_t *driver, uint32_t now_us)
         return drv8874_record_runtime_error(driver, DRV8874_RESULT_UNSUPPORTED);
     }
 
-    result = drv8874_map_port_result(
-        driver->config.port.set_sleep(driver->config.port.context, false)
-    );
-    if (result != DRV8874_RESULT_OK) {
-        return drv8874_record_runtime_error(driver, result);
-    }
-
-    /* Unsigned addition intentionally wraps in the common microsecond timebase. */
-    driver->next_deadline_us = now_us + driver->config.wake_delay_us;
+    /* The sleep API has no timestamp; start a conservative low guard here. */
+    driver->next_deadline_us = now_us + DRV8874_SLEEP_MIN_US;
     driver->deadline_valid = true;
-    drv8874_transition_state(driver, DRV8874_STATE_WAKING, DRV8874_EVENT_NONE);
+    drv8874_transition_state(driver, DRV8874_STATE_WAKE_GUARD, DRV8874_EVENT_NONE);
     return DRV8874_RESULT_ACCEPTED;
 }
 
@@ -569,30 +570,95 @@ static drv8874_result_t drv8874_service_recovery(drv8874_t *driver, uint32_t now
     return DRV8874_RESULT_OK;
 }
 
+/* Inhibit further commands and attempt sleep after an uncertain wake operation. */
+static drv8874_result_t drv8874_abort_wake(drv8874_t *driver, drv8874_result_t cause)
+{
+    drv8874_safe_action_effect_t effect;
+    drv8874_result_t safe_result;
+
+    driver->fault_latched = true;
+    driver->deadline_valid = false;
+    driver->next_deadline_us = 0U;
+    drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
+    safe_result = drv8874_apply_safe_action(&driver->config, DRV8874_SAFE_SLEEP, &effect);
+    if (safe_result == DRV8874_RESULT_OK) {
+        drv8874_commit_safe_effect(driver, &effect);
+    } else {
+        (void)drv8874_record_runtime_error(driver, safe_result);
+    }
+    return cause;
+}
+
+/* Release nSLEEP only after the low guard; anchor high timing on the next service. */
+static drv8874_result_t drv8874_release_sleep(drv8874_t *driver, uint32_t now_us)
+{
+    drv8874_result_t result;
+
+    if (!drv8874_deadline_reached(now_us, driver->next_deadline_us)) {
+        return DRV8874_RESULT_IN_PROGRESS;
+    }
+    result = drv8874_map_port_result(
+        driver->config.port.set_sleep(driver->config.port.context, false)
+    );
+    if (result != DRV8874_RESULT_OK) {
+        (void)drv8874_record_runtime_error(driver, result);
+        return drv8874_abort_wake(driver, result);
+    }
+    driver->next_deadline_us = now_us;
+    drv8874_transition_state(driver, DRV8874_STATE_WAKE_ANCHOR, DRV8874_EVENT_NONE);
+    return DRV8874_RESULT_IN_PROGRESS;
+}
+
+/* Check physical fault health before publishing wake completion. */
+static drv8874_result_t drv8874_complete_wake(drv8874_t *driver, uint32_t now_us)
+{
+    drv8874_result_t result;
+    drv8874_state_t awake_state;
+    bool fault_active;
+
+    if (!drv8874_deadline_reached(now_us, driver->next_deadline_us)) {
+        return DRV8874_RESULT_IN_PROGRESS;
+    }
+    if (driver->config.fault_policy == DRV8874_FAULT_LATCH_MANUAL) {
+        result = drv8874_read_fault_level(driver, &fault_active);
+        if (result != DRV8874_RESULT_OK) {
+            return drv8874_abort_wake(driver, result);
+        }
+        result = drv8874_handle_fault_sample(driver, fault_active, now_us);
+        if (result != DRV8874_RESULT_OK) {
+            return result;
+        }
+    }
+    awake_state = drv8874_awake_state_for_mode(driver->config.control_mode);
+    if (awake_state == DRV8874_STATE_COUNT) {
+        result = drv8874_record_runtime_error(driver, DRV8874_RESULT_INVALID_STATE);
+        return drv8874_abort_wake(driver, result);
+    }
+    driver->deadline_valid = false;
+    driver->next_deadline_us = 0U;
+    drv8874_transition_state(driver, awake_state, DRV8874_EVENT_WAKE_COMPLETED);
+    return DRV8874_RESULT_OK;
+}
+
 drv8874_result_t drv8874_service(drv8874_t *driver, uint32_t now_us)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
-    drv8874_state_t awake_state;
 
     if (result != DRV8874_RESULT_OK) {
         return result;
     }
 
     switch (driver->runtime_state) {
+        case DRV8874_STATE_WAKE_GUARD:
+            return drv8874_release_sleep(driver, now_us);
+
+        case DRV8874_STATE_WAKE_ANCHOR:
+            driver->next_deadline_us = now_us + driver->config.wake_delay_us;
+            drv8874_transition_state(driver, DRV8874_STATE_WAKING, DRV8874_EVENT_NONE);
+            return DRV8874_RESULT_IN_PROGRESS;
+
         case DRV8874_STATE_WAKING:
-            if (!drv8874_deadline_reached(now_us, driver->next_deadline_us)) {
-                return DRV8874_RESULT_IN_PROGRESS;
-            }
-
-            awake_state = drv8874_awake_state_for_mode(driver->config.control_mode);
-            if (awake_state == DRV8874_STATE_COUNT) {
-                return drv8874_record_runtime_error(driver, DRV8874_RESULT_INVALID_STATE);
-            }
-
-            driver->deadline_valid = false;
-            driver->next_deadline_us = 0U;
-            drv8874_transition_state(driver, awake_state, DRV8874_EVENT_WAKE_COMPLETED);
-            return DRV8874_RESULT_OK;
+            return drv8874_complete_wake(driver, now_us);
 
         case DRV8874_STATE_RECOVERING:
             return drv8874_service_recovery(driver, now_us);
@@ -1073,18 +1139,33 @@ drv8874_result_t drv8874_get_diagnostics(
 drv8874_result_t drv8874_clear_fault_latch(drv8874_t *driver)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
+    bool fault_active;
+    bool new_assertion;
 
     if (result != DRV8874_RESULT_OK) {
         return result;
     }
-    if (driver->fault_active) {
+    if (driver->runtime_state != DRV8874_STATE_SLEEPING) {
+        return drv8874_record_runtime_error(driver, driver->fault_active ?
+            DRV8874_RESULT_FAULT_ACTIVE : DRV8874_RESULT_INVALID_STATE);
+    }
+    if ((driver->config.port.capabilities & DRV8874_CAP_FAULT_READ) != 0U) {
+        result = drv8874_read_fault_level(driver, &fault_active);
+        if (result != DRV8874_RESULT_OK) {
+            driver->fault_latched = true;
+            return result;
+        }
+        new_assertion = fault_active && !driver->fault_active;
+        result = drv8874_handle_fault_sample(driver, fault_active, 0U);
+        if (new_assertion) {
+            driver->diagnostics.last_fault_time_valid = false;
+        }
+        if (result != DRV8874_RESULT_OK) {
+            return result;
+        }
+    } else if (driver->fault_active) {
         return drv8874_record_runtime_error(driver, DRV8874_RESULT_FAULT_ACTIVE);
     }
-
-    if (driver->runtime_state != DRV8874_STATE_SLEEPING) {
-        return drv8874_record_runtime_error(driver, DRV8874_RESULT_INVALID_STATE);
-    }
-
     driver->fault_latched = false;
     return DRV8874_RESULT_OK;
 }
