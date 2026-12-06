@@ -1,0 +1,705 @@
+/**
+ * @file drv8874_stm32g0.c
+ * @brief STM32G0 register-level adapter for the portable DRV8874 core.
+ *
+ * @details
+ * CubeMX owns initial peripheral configuration. This adapter owns runtime
+ * register access for its bound inputs and exclusively managed PWM timers.
+ * Motor Control serializes calls in application context. Binding validates
+ * resources without enabling the motor; callbacks preserve the configured
+ * sleep/wake and low-before-high output ordering.
+ */
+#include "drv8874_stm32g0.h"
+
+#include <stddef.h>
+
+/* Signature distinguishes a bound adapter from zero-initialized storage. */
+#define DRV8874_STM32G0_SIGNATURE UINT32_C(0x53383834)
+/* GPIO BSRR/IDR pin positions occupy the lower 16 bits. */
+#define DRV8874_STM32G0_GPIO_MASK UINT32_C(0x0000FFFF)
+
+/* Temporary effects are prepared for both inputs before any register write. */
+typedef struct {
+    bool electrical_low; /**< Prepared effect commands a low input level. */
+    bool gpio_high; /**< GPIO output level when the endpoint is GPIO. */
+    uint32_t compare; /**< PWM compare in timer ticks when the endpoint is PWM. */
+} drv8874_stm32g0_input_effect_t;
+
+/* Accept exactly one GPIO pin in the 16-bit STM32 port mask. */
+static bool drv8874_stm32g0_pin_mask_valid(uint32_t pin_mask)
+{
+    return (pin_mask != 0U) &&
+           ((pin_mask & (pin_mask - 1U)) == 0U) &&
+           ((pin_mask & ~DRV8874_STM32G0_GPIO_MASK) == 0U);
+}
+
+/* Recognize the explicit absent-resource descriptor. */
+static bool drv8874_stm32g0_gpio_absent(const drv8874_stm32g0_gpio_t *gpio)
+{
+    return (gpio->port == NULL) && (gpio->pin_mask == 0U);
+}
+
+/* Accept an absent resource or a valid single-pin GPIO binding. */
+static bool drv8874_stm32g0_optional_gpio_valid(const drv8874_stm32g0_gpio_t *gpio)
+{
+    if (drv8874_stm32g0_gpio_absent(gpio)) {
+        return true;
+    }
+    return (gpio->port != NULL) && drv8874_stm32g0_pin_mask_valid(gpio->pin_mask);
+}
+
+/* Detect two descriptors that refer to the same physical GPIO pin. */
+static bool drv8874_stm32g0_same_gpio(
+    const GPIO_TypeDef *first_port,
+    uint32_t first_mask,
+    const GPIO_TypeDef *second_port,
+    uint32_t second_mask
+)
+{
+    return (first_port == second_port) && (first_mask == second_mask);
+}
+
+/* Map a logical channel to its CMSIS CCxE bit. */
+static uint32_t drv8874_stm32g0_channel_enable_mask(drv8874_stm32g0_tim_channel_t channel)
+{
+    switch (channel) {
+        case DRV8874_STM32G0_TIM_CHANNEL_1:
+            return TIM_CCER_CC1E;
+        case DRV8874_STM32G0_TIM_CHANNEL_2:
+            return TIM_CCER_CC2E;
+        case DRV8874_STM32G0_TIM_CHANNEL_3:
+            return TIM_CCER_CC3E;
+        case DRV8874_STM32G0_TIM_CHANNEL_4:
+            return TIM_CCER_CC4E;
+        case DRV8874_STM32G0_TIM_CHANNEL_COUNT:
+        default:
+            return 0U;
+    }
+}
+
+/* Map a logical channel to its CMSIS CCxP bit or an invalid sentinel. */
+static uint32_t drv8874_stm32g0_channel_polarity_mask(drv8874_stm32g0_tim_channel_t channel)
+{
+    switch (channel) {
+        case DRV8874_STM32G0_TIM_CHANNEL_1:
+            return TIM_CCER_CC1P;
+        case DRV8874_STM32G0_TIM_CHANNEL_2:
+            return TIM_CCER_CC2P;
+        case DRV8874_STM32G0_TIM_CHANNEL_3:
+            return TIM_CCER_CC3P;
+        case DRV8874_STM32G0_TIM_CHANNEL_4:
+            return TIM_CCER_CC4P;
+        case DRV8874_STM32G0_TIM_CHANNEL_COUNT:
+        default:
+            return UINT32_MAX;
+    }
+}
+
+/* Resolve the selected CCR without assuming register-array pointer arithmetic. */
+static volatile uint32_t *drv8874_stm32g0_compare_register(
+    const drv8874_stm32g0_input_endpoint_t *endpoint
+)
+{
+    TIM_TypeDef *timer = endpoint->resource.pwm.timer;
+
+    switch (endpoint->resource.pwm.channel) {
+        case DRV8874_STM32G0_TIM_CHANNEL_1:
+            return &timer->CCR1;
+        case DRV8874_STM32G0_TIM_CHANNEL_2:
+            return &timer->CCR2;
+        case DRV8874_STM32G0_TIM_CHANNEL_3:
+            return &timer->CCR3;
+        case DRV8874_STM32G0_TIM_CHANNEL_4:
+            return &timer->CCR4;
+        case DRV8874_STM32G0_TIM_CHANNEL_COUNT:
+        default:
+            return NULL;
+    }
+}
+
+/* Check edge-aligned up-counting, active-high PWM mode 1 and preload. */
+static bool drv8874_stm32g0_pwm_mode_valid(const drv8874_stm32g0_pwm_endpoint_t *pwm)
+{
+    uint32_t ccmr;
+    uint32_t mode;
+    uint32_t preload;
+    uint32_t mode_extension;
+    uint32_t polarity_mask;
+
+    if ((pwm->timer->CR1 & (TIM_CR1_DIR | TIM_CR1_CMS)) != 0U) {
+        return false;
+    }
+
+    polarity_mask = drv8874_stm32g0_channel_polarity_mask(pwm->channel);
+    if ((polarity_mask == UINT32_MAX) ||
+       ((pwm->timer->CCER & polarity_mask) != 0U)) {
+        return false;
+    }
+
+    /* RM0454 TIMx_CCMR1/2 output mode: OCxM[3] is separate from OCxM[2:0]. */
+    switch (pwm->channel) {
+        case DRV8874_STM32G0_TIM_CHANNEL_1:
+            ccmr = pwm->timer->CCMR1;
+            mode = (ccmr >> 4U) & 0x7U;
+            preload = (ccmr >> 3U) & 0x1U;
+            mode_extension = (ccmr >> 16U) & 0x1U;
+            break;
+        case DRV8874_STM32G0_TIM_CHANNEL_2:
+            ccmr = pwm->timer->CCMR1;
+            mode = (ccmr >> 12U) & 0x7U;
+            preload = (ccmr >> 11U) & 0x1U;
+            mode_extension = (ccmr >> 24U) & 0x1U;
+            break;
+        case DRV8874_STM32G0_TIM_CHANNEL_3:
+            ccmr = pwm->timer->CCMR2;
+            mode = (ccmr >> 4U) & 0x7U;
+            preload = (ccmr >> 3U) & 0x1U;
+            mode_extension = (ccmr >> 16U) & 0x1U;
+            break;
+        case DRV8874_STM32G0_TIM_CHANNEL_4:
+            ccmr = pwm->timer->CCMR2;
+            mode = (ccmr >> 12U) & 0x7U;
+            preload = (ccmr >> 11U) & 0x1U;
+            mode_extension = (ccmr >> 24U) & 0x1U;
+            break;
+        case DRV8874_STM32G0_TIM_CHANNEL_COUNT:
+        default:
+            return false;
+    }
+
+    /* OCxM = 0b0110 selects PWM mode 1; OCxPE enables compare preload. */
+    return (mode == 6U) && (mode_extension == 0U) && (preload == 1U);
+}
+
+/* Validate GPIO or PWM resources before using their register addresses. */
+static bool drv8874_stm32g0_endpoint_valid(const drv8874_stm32g0_input_endpoint_t *endpoint)
+{
+    switch (endpoint->kind) {
+        case DRV8874_STM32G0_ENDPOINT_GPIO:
+            return (endpoint->resource.gpio.port != NULL) &&
+                   drv8874_stm32g0_pin_mask_valid(endpoint->resource.gpio.pin_mask);
+
+        case DRV8874_STM32G0_ENDPOINT_PWM:
+            if ((endpoint->resource.pwm.timer == NULL) ||
+               ((unsigned int)endpoint->resource.pwm.channel >=
+                (unsigned int)DRV8874_STM32G0_TIM_CHANNEL_COUNT) ||
+               (endpoint->resource.pwm.period_ticks == 0U) ||
+               (endpoint->resource.pwm.period_ticks > DRV8874_STM32G0_PWM_PERIOD_MAX) ||
+               ((unsigned int)endpoint->resource.pwm.runtime_policy >=
+                (unsigned int)DRV8874_STM32G0_PWM_RUNTIME_POLICY_COUNT)) {
+                return false;
+            }
+
+            if ((endpoint->resource.pwm.timer->ARR + 1U) !=
+               endpoint->resource.pwm.period_ticks) {
+                return false;
+            }
+
+            if (!drv8874_stm32g0_pwm_mode_valid(&endpoint->resource.pwm)) {
+                return false;
+            }
+
+            return true;
+
+        case DRV8874_STM32G0_ENDPOINT_KIND_COUNT:
+        default:
+            return false;
+    }
+}
+
+/* Require a stopped counter, disabled channel and zero CCR before binding. */
+static bool drv8874_stm32g0_gated_endpoint_safe_at_bind(
+    const drv8874_stm32g0_input_endpoint_t *endpoint
+)
+{
+    volatile uint32_t *compare_register;
+    uint32_t channel_mask;
+
+    if ((endpoint->kind != DRV8874_STM32G0_ENDPOINT_PWM) ||
+       (endpoint->resource.pwm.runtime_policy !=
+        DRV8874_STM32G0_PWM_RUNTIME_GATED_EXCLUSIVE)) {
+        return true;
+    }
+
+    channel_mask = drv8874_stm32g0_channel_enable_mask(
+        endpoint->resource.pwm.channel
+    );
+    compare_register = drv8874_stm32g0_compare_register(endpoint);
+
+    return (channel_mask != 0U) &&
+           (compare_register != NULL) &&
+           ((endpoint->resource.pwm.timer->CR1 & TIM_CR1_CEN) == 0U) &&
+           ((endpoint->resource.pwm.timer->CCER & channel_mask) == 0U) &&
+           (*compare_register == 0U);
+}
+
+/* Reject conflicting resources and inconsistent optional callbacks before binding. */
+static drv8874_result_t drv8874_stm32g0_validate_config(const drv8874_stm32g0_config_t *config)
+{
+    unsigned int index;
+
+    if (config == NULL) {
+        return DRV8874_RESULT_NULL_ARGUMENT;
+    }
+
+    if (!drv8874_stm32g0_endpoint_valid(&config->inputs[DRV8874_INPUT_1]) ||
+       !drv8874_stm32g0_endpoint_valid(&config->inputs[DRV8874_INPUT_2]) ||
+       !drv8874_stm32g0_optional_gpio_valid(&config->sleep) ||
+       !drv8874_stm32g0_optional_gpio_valid(&config->fault) ||
+       !drv8874_stm32g0_gated_endpoint_safe_at_bind(&config->inputs[DRV8874_INPUT_1]) ||
+       !drv8874_stm32g0_gated_endpoint_safe_at_bind(&config->inputs[DRV8874_INPUT_2])) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+
+    if ((config->inputs[DRV8874_INPUT_1].kind == DRV8874_STM32G0_ENDPOINT_GPIO) &&
+       (config->inputs[DRV8874_INPUT_2].kind == DRV8874_STM32G0_ENDPOINT_GPIO) &&
+       drv8874_stm32g0_same_gpio(
+           config->inputs[DRV8874_INPUT_1].resource.gpio.port,
+           config->inputs[DRV8874_INPUT_1].resource.gpio.pin_mask,
+           config->inputs[DRV8874_INPUT_2].resource.gpio.port,
+           config->inputs[DRV8874_INPUT_2].resource.gpio.pin_mask
+       )) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+
+    if ((config->inputs[DRV8874_INPUT_1].kind == DRV8874_STM32G0_ENDPOINT_PWM) &&
+       (config->inputs[DRV8874_INPUT_2].kind == DRV8874_STM32G0_ENDPOINT_PWM) &&
+       (config->inputs[DRV8874_INPUT_1].resource.pwm.timer ==
+        config->inputs[DRV8874_INPUT_2].resource.pwm.timer)) {
+        if ((config->inputs[DRV8874_INPUT_1].resource.pwm.channel ==
+            config->inputs[DRV8874_INPUT_2].resource.pwm.channel) ||
+           (config->inputs[DRV8874_INPUT_1].resource.pwm.period_ticks !=
+            config->inputs[DRV8874_INPUT_2].resource.pwm.period_ticks) ||
+           (config->inputs[DRV8874_INPUT_1].resource.pwm.runtime_policy !=
+            config->inputs[DRV8874_INPUT_2].resource.pwm.runtime_policy)) {
+            return DRV8874_RESULT_INVALID_ARGUMENT;
+        }
+    }
+
+    if (!drv8874_stm32g0_gpio_absent(&config->sleep) &&
+       !drv8874_stm32g0_gpio_absent(&config->fault) &&
+       drv8874_stm32g0_same_gpio(
+           config->sleep.port,
+           config->sleep.pin_mask,
+           config->fault.port,
+           config->fault.pin_mask
+       )) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+
+    for (index = 0U; index < (unsigned int)DRV8874_INPUT_COUNT; index++) {
+        const drv8874_stm32g0_input_endpoint_t *endpoint = &config->inputs[index];
+
+        if (endpoint->kind == DRV8874_STM32G0_ENDPOINT_GPIO) {
+            if ((!drv8874_stm32g0_gpio_absent(&config->sleep) &&
+                drv8874_stm32g0_same_gpio(
+                    endpoint->resource.gpio.port,
+                    endpoint->resource.gpio.pin_mask,
+                    config->sleep.port,
+                    config->sleep.pin_mask
+                )) ||
+               (!drv8874_stm32g0_gpio_absent(&config->fault) &&
+                drv8874_stm32g0_same_gpio(
+                    endpoint->resource.gpio.port,
+                    endpoint->resource.gpio.pin_mask,
+                    config->fault.port,
+                    config->fault.pin_mask
+                ))) {
+                return DRV8874_RESULT_INVALID_ARGUMENT;
+            }
+        }
+    }
+
+    if ((config->current.read_current_ma == NULL) &&
+       (config->current.context != NULL)) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+
+    return DRV8874_RESULT_OK;
+}
+
+/* Recover a bound adapter from the opaque portable port context. */
+static drv8874_stm32g0_adapter_t *drv8874_stm32g0_from_context(void *context)
+{
+    drv8874_stm32g0_adapter_t *adapter = (drv8874_stm32g0_adapter_t *)context;
+
+    if ((adapter == NULL) ||
+       (adapter->signature != DRV8874_STM32G0_SIGNATURE) ||
+       (adapter->config == NULL)) {
+        return NULL;
+    }
+    return adapter;
+}
+
+/* Convert normalized duty to timer ticks with truncation toward zero. */
+static uint32_t drv8874_stm32g0_duty_to_compare(uint32_t period_ticks, drv8874_duty_t duty)
+{
+    /* Validated maxima: 65535 * 10000 = 655350000, within uint32_t. */
+    /* Duty zero maps to CCR=0; maximum duty maps to CCR=ARR+1. */
+    return (period_ticks * (uint32_t)duty) / DRV8874_DUTY_MAX;
+}
+
+/* Validate an input command and compute its register effect without writes. */
+static drv8874_port_result_t drv8874_stm32g0_prepare_input(
+    const drv8874_stm32g0_input_endpoint_t *endpoint,
+    const drv8874_input_command_t *command,
+    drv8874_stm32g0_input_effect_t *effect
+)
+{
+    if (!drv8874_stm32g0_endpoint_valid(endpoint) ||
+       (command == NULL) ||
+       ((unsigned int)command->kind >= (unsigned int)DRV8874_INPUT_KIND_COUNT) ||
+       (command->duty > DRV8874_DUTY_MAX) ||
+       ((command->kind != DRV8874_INPUT_PWM) && (command->duty != 0U))) {
+        return DRV8874_PORT_ERROR;
+    }
+
+    effect->electrical_low = false;
+    effect->gpio_high = false;
+    effect->compare = 0U;
+
+    if (endpoint->kind == DRV8874_STM32G0_ENDPOINT_GPIO) {
+        if (command->kind == DRV8874_INPUT_PWM) {
+            return DRV8874_PORT_UNSUPPORTED;
+        }
+        effect->gpio_high = command->kind == DRV8874_INPUT_HIGH;
+        effect->electrical_low = !effect->gpio_high;
+        return DRV8874_PORT_OK;
+    }
+
+    switch (command->kind) {
+        case DRV8874_INPUT_LOW:
+            effect->compare = 0U;
+            break;
+        case DRV8874_INPUT_HIGH:
+            effect->compare = endpoint->resource.pwm.period_ticks;
+            break;
+        case DRV8874_INPUT_PWM:
+            effect->compare = drv8874_stm32g0_duty_to_compare(
+                endpoint->resource.pwm.period_ticks,
+                command->duty
+            );
+            break;
+        case DRV8874_INPUT_KIND_COUNT:
+        default:
+            return DRV8874_PORT_ERROR;
+    }
+
+    effect->electrical_low = effect->compare == 0U;
+    return DRV8874_PORT_OK;
+}
+
+/* Apply a prepared GPIO or PWM effect through the owning peripheral. */
+static void drv8874_stm32g0_write_input(
+    const drv8874_stm32g0_input_endpoint_t *endpoint,
+    const drv8874_stm32g0_input_effect_t *effect
+)
+{
+    if (endpoint->kind == DRV8874_STM32G0_ENDPOINT_GPIO) {
+        /* BSRR sets or resets the selected pin without an ODR read-modify-write. */
+        endpoint->resource.gpio.port->BSRR = effect->gpio_high
+            ? endpoint->resource.gpio.pin_mask
+            : (endpoint->resource.gpio.pin_mask << 16U);
+    } else {
+        volatile uint32_t *compare_register = drv8874_stm32g0_compare_register(endpoint);
+        *compare_register = effect->compare;
+    }
+}
+
+/* Request a timer update to transfer preloaded compare values. */
+static void drv8874_stm32g0_force_timer_update(TIM_TypeDef *timer)
+{
+    /* UG transfers preload values; retain the existing UIF-clear sequence. */
+    timer->EGR = TIM_EGR_UG;
+    timer->SR &= ~TIM_SR_UIF;
+}
+
+/* Transfer zero compares before applying nonzero input effects. */
+static void drv8874_stm32g0_latch_low_pwm_effects(
+    const drv8874_stm32g0_config_t *config,
+    const drv8874_stm32g0_input_effect_t effects[DRV8874_INPUT_COUNT]
+)
+{
+    unsigned int index;
+    TIM_TypeDef *first_timer = NULL;
+
+    for (index = 0U; index < (unsigned int)DRV8874_INPUT_COUNT; index++) {
+        if ((config->inputs[index].kind == DRV8874_STM32G0_ENDPOINT_PWM) &&
+           effects[index].electrical_low) {
+            TIM_TypeDef *timer = config->inputs[index].resource.pwm.timer;
+
+            if (timer != first_timer) {
+                drv8874_stm32g0_force_timer_update(timer);
+                if (first_timer == NULL) {
+                    first_timer = timer;
+                }
+            }
+        }
+    }
+}
+
+/* Validate both commands before writing outputs in the required order. */
+static drv8874_port_result_t drv8874_stm32g0_apply_inputs(
+    void *context,
+    const drv8874_input_command_t *input1,
+    const drv8874_input_command_t *input2
+)
+{
+    drv8874_stm32g0_adapter_t *adapter = drv8874_stm32g0_from_context(context);
+    const drv8874_input_command_t *commands[DRV8874_INPUT_COUNT] = {input1, input2};
+    drv8874_stm32g0_input_effect_t effects[DRV8874_INPUT_COUNT];
+    drv8874_port_result_t result;
+    unsigned int index;
+
+    if (adapter == NULL) {
+        return DRV8874_PORT_ERROR;
+    }
+
+    /* Reject either invalid command before touching the first output. */
+    for (index = 0U; index < (unsigned int)DRV8874_INPUT_COUNT; index++) {
+        result = drv8874_stm32g0_prepare_input(
+            &adapter->config->inputs[index],
+            commands[index],
+            &effects[index]
+        );
+        if (result != DRV8874_PORT_OK) {
+            return result;
+        }
+    }
+
+    /* Phase 1: force low outputs and latch zero PWM before any high output. */
+    for (index = 0U; index < (unsigned int)DRV8874_INPUT_COUNT; index++) {
+        if (effects[index].electrical_low) {
+            drv8874_stm32g0_write_input(&adapter->config->inputs[index], &effects[index]);
+        }
+    }
+
+    drv8874_stm32g0_latch_low_pwm_effects(adapter->config, effects);
+
+    /* Phase 2: apply non-low GPIO levels before nonzero PWM. */
+    for (index = 0U; index < (unsigned int)DRV8874_INPUT_COUNT; index++) {
+        if (!effects[index].electrical_low &&
+           (adapter->config->inputs[index].kind == DRV8874_STM32G0_ENDPOINT_GPIO)) {
+            drv8874_stm32g0_write_input(&adapter->config->inputs[index], &effects[index]);
+        }
+    }
+
+    for (index = 0U; index < (unsigned int)DRV8874_INPUT_COUNT; index++) {
+        if (!effects[index].electrical_low &&
+           (adapter->config->inputs[index].kind == DRV8874_STM32G0_ENDPOINT_PWM)) {
+            drv8874_stm32g0_write_input(&adapter->config->inputs[index], &effects[index]);
+        }
+    }
+
+    return DRV8874_PORT_OK;
+}
+
+/* Avoid gating the same managed timer twice for two endpoints. */
+static bool drv8874_stm32g0_timer_already_handled(
+    const drv8874_stm32g0_config_t *config,
+    unsigned int current_index,
+    TIM_TypeDef *timer
+)
+{
+    unsigned int index;
+
+    for (index = 0U; index < current_index; index++) {
+        if ((config->inputs[index].kind == DRV8874_STM32G0_ENDPOINT_PWM) &&
+           (config->inputs[index].resource.pwm.runtime_policy ==
+            DRV8874_STM32G0_PWM_RUNTIME_GATED_EXCLUSIVE) &&
+           (config->inputs[index].resource.pwm.timer == timer)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Start or stop an exclusively owned PWM timer with zero compare. */
+static void drv8874_stm32g0_set_managed_timer_runtime(
+    const drv8874_stm32g0_config_t *config,
+    TIM_TypeDef *timer,
+    bool enable
+)
+{
+    uint32_t channel_mask = 0U;
+    unsigned int index;
+
+    for (index = 0U; index < (unsigned int)DRV8874_INPUT_COUNT; index++) {
+        const drv8874_stm32g0_input_endpoint_t *endpoint = &config->inputs[index];
+        if ((endpoint->kind == DRV8874_STM32G0_ENDPOINT_PWM) &&
+           (endpoint->resource.pwm.runtime_policy ==
+            DRV8874_STM32G0_PWM_RUNTIME_GATED_EXCLUSIVE) &&
+           (endpoint->resource.pwm.timer == timer)) {
+            volatile uint32_t *compare_register = drv8874_stm32g0_compare_register(endpoint);
+            *compare_register = 0U;
+            channel_mask |= drv8874_stm32g0_channel_enable_mask(endpoint->resource.pwm.channel);
+        }
+    }
+
+    if (enable) {
+        /* Transfer zero CCR before enabling channel, MOE and counter. */
+        timer->CR1 &= ~TIM_CR1_CEN;
+        timer->CNT = 0U;
+        drv8874_stm32g0_force_timer_update(timer);
+        timer->CCER |= channel_mask;
+        if (timer == TIM1) {
+            timer->BDTR |= TIM_BDTR_MOE;
+        }
+        timer->CR1 |= TIM_CR1_CEN;
+    } else {
+        timer->CCER &= ~channel_mask;
+        if (timer == TIM1) {
+            timer->BDTR &= ~TIM_BDTR_MOE;
+        }
+        timer->CR1 &= ~TIM_CR1_CEN;
+        timer->CNT = 0U;
+    }
+}
+
+/* Gate each distinct adapter-owned PWM timer once. */
+static void drv8874_stm32g0_set_all_managed_pwm_runtime(
+    const drv8874_stm32g0_config_t *config,
+    bool enable
+)
+{
+    unsigned int index;
+
+    for (index = 0U; index < (unsigned int)DRV8874_INPUT_COUNT; index++) {
+        const drv8874_stm32g0_input_endpoint_t *endpoint = &config->inputs[index];
+        if ((endpoint->kind == DRV8874_STM32G0_ENDPOINT_PWM) &&
+           (endpoint->resource.pwm.runtime_policy ==
+            DRV8874_STM32G0_PWM_RUNTIME_GATED_EXCLUSIVE) &&
+           !drv8874_stm32g0_timer_already_handled(config, index, endpoint->resource.pwm.timer)) {
+            drv8874_stm32g0_set_managed_timer_runtime(
+                config,
+                endpoint->resource.pwm.timer,
+                enable
+            );
+        }
+    }
+}
+
+/* Sequence active-low nSLEEP and the managed PWM runtime gate. */
+static drv8874_port_result_t drv8874_stm32g0_set_sleep(void *context, bool sleep_requested)
+{
+    drv8874_stm32g0_adapter_t *adapter = drv8874_stm32g0_from_context(context);
+    const drv8874_stm32g0_gpio_t *sleep;
+
+    if (adapter == NULL) {
+        return DRV8874_PORT_ERROR;
+    }
+
+    sleep = &adapter->config->sleep;
+    if (!drv8874_stm32g0_optional_gpio_valid(sleep)) {
+        return DRV8874_PORT_ERROR;
+    }
+    if (drv8874_stm32g0_gpio_absent(sleep)) {
+        return DRV8874_PORT_UNSUPPORTED;
+    }
+
+    if (sleep_requested) {
+        /* Assert nSLEEP before stopping the managed PWM resource. */
+        sleep->port->BSRR = sleep->pin_mask << 16U;
+        drv8874_stm32g0_set_all_managed_pwm_runtime(adapter->config, false);
+    } else {
+        /* Start with zero PWM before releasing nSLEEP. */
+        drv8874_stm32g0_set_all_managed_pwm_runtime(adapter->config, true);
+        sleep->port->BSRR = sleep->pin_mask;
+    }
+
+    return DRV8874_PORT_OK;
+}
+
+/* Sample active-low nFAULT through the configured GPIO input. */
+static drv8874_port_result_t drv8874_stm32g0_read_fault(void *context, bool *fault_active)
+{
+    drv8874_stm32g0_adapter_t *adapter = drv8874_stm32g0_from_context(context);
+    const drv8874_stm32g0_gpio_t *fault;
+
+    if ((adapter == NULL) || (fault_active == NULL)) {
+        return DRV8874_PORT_ERROR;
+    }
+
+    fault = &adapter->config->fault;
+    if (!drv8874_stm32g0_optional_gpio_valid(fault)) {
+        return DRV8874_PORT_ERROR;
+    }
+    if (drv8874_stm32g0_gpio_absent(fault)) {
+        return DRV8874_PORT_UNSUPPORTED;
+    }
+
+    *fault_active = (fault->port->IDR & fault->pin_mask) == 0U;
+    return DRV8874_PORT_OK;
+}
+
+/* Forward the optional current request to its configured provider. */
+static drv8874_port_result_t drv8874_stm32g0_read_current_ma(void *context, uint32_t *current_ma)
+{
+    drv8874_stm32g0_adapter_t *adapter = drv8874_stm32g0_from_context(context);
+
+    if ((adapter == NULL) || (current_ma == NULL)) {
+        return DRV8874_PORT_ERROR;
+    }
+    if (adapter->config->current.read_current_ma == NULL) {
+        return DRV8874_PORT_UNSUPPORTED;
+    }
+
+    return adapter->config->current.read_current_ma(
+        adapter->config->current.context,
+        current_ma
+    );
+}
+
+drv8874_result_t drv8874_stm32g0_port_init(
+    drv8874_stm32g0_adapter_t *adapter,
+    const drv8874_stm32g0_config_t *config,
+    drv8874_port_t *port
+)
+{
+    drv8874_result_t result;
+    drv8874_port_t constructed_port = {0};
+
+    if ((adapter == NULL) || (port == NULL)) {
+        return DRV8874_RESULT_NULL_ARGUMENT;
+    }
+    if (adapter->signature == DRV8874_STM32G0_SIGNATURE) {
+        return DRV8874_RESULT_ALREADY_INITIALIZED;
+    }
+    if (adapter->signature != 0U) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+
+    result = drv8874_stm32g0_validate_config(config);
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
+
+    /* Borrow immutable configuration; no runtime copy or peripheral writes. */
+    adapter->config = config;
+    adapter->signature = DRV8874_STM32G0_SIGNATURE;
+
+    constructed_port.context = adapter;
+    constructed_port.apply_inputs = drv8874_stm32g0_apply_inputs;
+
+    if (config->inputs[DRV8874_INPUT_1].kind == DRV8874_STM32G0_ENDPOINT_PWM) {
+        constructed_port.capabilities |= DRV8874_CAP_PWM_IN1;
+    }
+    if (config->inputs[DRV8874_INPUT_2].kind == DRV8874_STM32G0_ENDPOINT_PWM) {
+        constructed_port.capabilities |= DRV8874_CAP_PWM_IN2;
+    }
+    if (!drv8874_stm32g0_gpio_absent(&config->sleep)) {
+        constructed_port.capabilities |= DRV8874_CAP_SLEEP_CONTROL;
+        constructed_port.set_sleep = drv8874_stm32g0_set_sleep;
+    }
+    if (!drv8874_stm32g0_gpio_absent(&config->fault)) {
+        constructed_port.capabilities |= DRV8874_CAP_FAULT_READ;
+        constructed_port.read_fault = drv8874_stm32g0_read_fault;
+    }
+    if (config->current.read_current_ma != NULL) {
+        constructed_port.capabilities |= DRV8874_CAP_CURRENT_READ;
+        constructed_port.read_current_ma = drv8874_stm32g0_read_current_ma;
+    }
+
+    *port = constructed_port;
+    return DRV8874_RESULT_OK;
+}
