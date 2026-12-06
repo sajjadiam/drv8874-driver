@@ -1,4 +1,6 @@
-# DRV8874 Driver
+# DRV8874 C11 Driver Library
+
+[![Standard](https://img.shields.io/badge/C-C11-blue)](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf)
 
 Portable embedded C driver for the Texas Instruments DRV8874 single H-bridge motor driver.
 
@@ -30,29 +32,34 @@ The PMODE and IMODE hardware configuration must match the selected control mode 
 - STM32G030 register-level adapter with GPIO/PWM endpoint configuration and timer ownership policies.
 - Standalone host unit-test source with a fake hardware port.
 
-The source files are imported unchanged from an existing internal driver implementation. Some policies and comments reflect that implementation's original integration constraints. Hardware current regulation is not implemented by software PWM, and the optional current-read callback is not a complete IPROPI acquisition or calibration implementation.
+The baseline was imported from an existing internal driver implementation; the source organization and documentation now follow the DRV8701 library conventions without changing the core operation. Some policies and comments reflect that implementation's original integration constraints. Hardware current regulation is not implemented by software PWM, and the optional current-read callback is not a complete IPROPI acquisition or calibration implementation.
 
 ## Repository layout
 
 ```text
-include/
-  drv8874.h
 src/
+  drv8874.h
+  drv8874_config.h
+  drv8874_port.h
   drv8874.c
-ports/stm32g0/
+ports/stm32/
   drv8874_stm32g0.h
   drv8874_stm32g0.c
 tests/unit/
   test_drv8874_core.c
+docs/
+  CODING_GUIDELINES.md
 README.md
 ```
+
+The core headers and implementation reside together in `src/`. See [coding guidelines](docs/CODING_GUIDELINES.md).
 
 ## Host test build
 
 A proposed standalone GCC command, from the repository root:
 
 ```sh
-gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude \
+gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -Isrc \
     src/drv8874.c tests/unit/test_drv8874_core.c -o test_drv8874_core
 ./test_drv8874_core --list
 for scenario in $(./test_drv8874_core --list); do

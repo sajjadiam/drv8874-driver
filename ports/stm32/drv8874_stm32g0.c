@@ -650,6 +650,10 @@ static drv8874_port_result_t drv8874_stm32g0_read_current_ma(void *context, uint
     );
 }
 
+/* =========================================================================
+ * API 01: drv8874_stm32g0_port_init
+ * ========================================================================= */
+
 drv8874_result_t drv8874_stm32g0_port_init(
     drv8874_stm32g0_adapter_t *adapter,
     const drv8874_stm32g0_config_t *config,

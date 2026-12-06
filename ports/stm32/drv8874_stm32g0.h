@@ -10,8 +10,8 @@
  * Motor Control owns the adapter instance. Configuration is borrowed; callbacks
  * execute in serialized application context, not as independent ISR services.
  */
-#ifndef DRV8874_STM32G0_H_
-#define DRV8874_STM32G0_H_
+#ifndef DRV8874_STM32G0_H
+#define DRV8874_STM32G0_H
 
 #include "drv8874.h"
 #include "stm32g030xx.h"
@@ -161,4 +161,4 @@ drv8874_result_t drv8874_stm32g0_port_init(
 }
 #endif
 
-#endif /* DRV8874_STM32G0_H_ */
+#endif /* DRV8874_STM32G0_H */

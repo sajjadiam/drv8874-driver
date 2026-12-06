@@ -392,6 +392,10 @@ static drv8874_result_t drv8874_handle_fault_sample(
     return DRV8874_RESULT_FAULT_ACTIVE;
 }
 
+/* =========================================================================
+ * API 01: drv8874_init
+ * ========================================================================= */
+
 drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config)
 {
     drv8874_result_t result;
@@ -468,6 +472,10 @@ drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config)
     return initial_fault_active ? DRV8874_RESULT_FAULT_ACTIVE : DRV8874_RESULT_OK;
 }
 
+/* =========================================================================
+ * API 02: drv8874_wake
+ * ========================================================================= */
+
 drv8874_result_t drv8874_wake(drv8874_t *driver, uint32_t now_us)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
@@ -501,6 +509,10 @@ drv8874_result_t drv8874_wake(drv8874_t *driver, uint32_t now_us)
     drv8874_transition_state(driver, DRV8874_STATE_WAKING, DRV8874_EVENT_NONE);
     return DRV8874_RESULT_ACCEPTED;
 }
+
+/* =========================================================================
+ * API 03: drv8874_service
+ * ========================================================================= */
 
 drv8874_result_t drv8874_service(drv8874_t *driver, uint32_t now_us)
 {
@@ -594,6 +606,10 @@ drv8874_result_t drv8874_service(drv8874_t *driver, uint32_t now_us)
     }
 }
 
+/* =========================================================================
+ * API 04: drv8874_sleep
+ * ========================================================================= */
+
 drv8874_result_t drv8874_sleep(drv8874_t *driver)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
@@ -617,6 +633,10 @@ drv8874_result_t drv8874_sleep(drv8874_t *driver)
     drv8874_transition_state(driver, DRV8874_STATE_SLEEPING, DRV8874_EVENT_NONE);
     return DRV8874_RESULT_OK;
 }
+
+/* =========================================================================
+ * API 05: drv8874_drive
+ * ========================================================================= */
 
 drv8874_result_t drv8874_drive(
     drv8874_t *driver,
@@ -690,6 +710,10 @@ drv8874_result_t drv8874_drive(
     return DRV8874_RESULT_OK;
 }
 
+/* =========================================================================
+ * API 06: drv8874_brake
+ * ========================================================================= */
+
 drv8874_result_t drv8874_brake(drv8874_t *driver)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
@@ -722,6 +746,10 @@ drv8874_result_t drv8874_brake(drv8874_t *driver)
     return DRV8874_RESULT_OK;
 }
 
+/* =========================================================================
+ * API 07: drv8874_coast
+ * ========================================================================= */
+
 drv8874_result_t drv8874_coast(drv8874_t *driver)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
@@ -753,6 +781,10 @@ drv8874_result_t drv8874_coast(drv8874_t *driver)
     drv8874_transition_state(driver, effect.state, DRV8874_EVENT_NONE);
     return DRV8874_RESULT_OK;
 }
+
+/* =========================================================================
+ * API 08: drv8874_set_half_bridge
+ * ========================================================================= */
 
 drv8874_result_t drv8874_set_half_bridge(
     drv8874_t *driver,
@@ -823,6 +855,10 @@ drv8874_result_t drv8874_set_half_bridge(
     return drv8874_apply_input_commands(driver, inputs);
 }
 
+/* =========================================================================
+ * API 09: drv8874_poll_fault
+ * ========================================================================= */
+
 drv8874_result_t drv8874_poll_fault(drv8874_t *driver, uint32_t now_us)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
@@ -842,6 +878,10 @@ drv8874_result_t drv8874_poll_fault(drv8874_t *driver, uint32_t now_us)
     }
     return drv8874_handle_fault_sample(driver, fault_active, now_us);
 }
+
+/* =========================================================================
+ * API 10: drv8874_request_recovery
+ * ========================================================================= */
 
 drv8874_result_t drv8874_request_recovery(drv8874_t *driver, uint32_t now_us)
 {
@@ -883,6 +923,10 @@ drv8874_result_t drv8874_request_recovery(drv8874_t *driver, uint32_t now_us)
     return DRV8874_RESULT_ACCEPTED;
 }
 
+/* =========================================================================
+ * API 11: drv8874_read_current_ma
+ * ========================================================================= */
+
 drv8874_result_t drv8874_read_current_ma(drv8874_t *driver, uint32_t *current_ma)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
@@ -910,6 +954,10 @@ drv8874_result_t drv8874_read_current_ma(drv8874_t *driver, uint32_t *current_ma
     return DRV8874_RESULT_OK;
 }
 
+/* =========================================================================
+ * API 12: drv8874_get_snapshot
+ * ========================================================================= */
+
 drv8874_result_t drv8874_get_snapshot(const drv8874_t *driver, drv8874_snapshot_t *snapshot)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
@@ -929,6 +977,10 @@ drv8874_result_t drv8874_get_snapshot(const drv8874_t *driver, drv8874_snapshot_
     return DRV8874_RESULT_OK;
 }
 
+/* =========================================================================
+ * API 13: drv8874_peek_events
+ * ========================================================================= */
+
 drv8874_result_t drv8874_peek_events(const drv8874_t *driver, drv8874_events_t *events)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
@@ -943,6 +995,10 @@ drv8874_result_t drv8874_peek_events(const drv8874_t *driver, drv8874_events_t *
     *events = driver->pending_events;
     return DRV8874_RESULT_OK;
 }
+
+/* =========================================================================
+ * API 14: drv8874_take_events
+ * ========================================================================= */
 
 drv8874_result_t drv8874_take_events(drv8874_t *driver, drv8874_events_t *events)
 {
@@ -961,6 +1017,10 @@ drv8874_result_t drv8874_take_events(drv8874_t *driver, drv8874_events_t *events
     return DRV8874_RESULT_OK;
 }
 
+/* =========================================================================
+ * API 15: drv8874_get_schedule
+ * ========================================================================= */
+
 drv8874_result_t drv8874_get_schedule(const drv8874_t *driver, drv8874_schedule_t *schedule)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
@@ -976,6 +1036,10 @@ drv8874_result_t drv8874_get_schedule(const drv8874_t *driver, drv8874_schedule_
     schedule->next_deadline_us = driver->next_deadline_us;
     return DRV8874_RESULT_OK;
 }
+
+/* =========================================================================
+ * API 16: drv8874_get_diagnostics
+ * ========================================================================= */
 
 drv8874_result_t drv8874_get_diagnostics(
     const drv8874_t *driver,
@@ -993,6 +1057,10 @@ drv8874_result_t drv8874_get_diagnostics(
     *diagnostics = driver->diagnostics;
     return DRV8874_RESULT_OK;
 }
+
+/* =========================================================================
+ * API 17: drv8874_clear_fault_latch
+ * ========================================================================= */
 
 drv8874_result_t drv8874_clear_fault_latch(drv8874_t *driver)
 {
@@ -1013,6 +1081,10 @@ drv8874_result_t drv8874_clear_fault_latch(drv8874_t *driver)
     return DRV8874_RESULT_OK;
 }
 
+/* =========================================================================
+ * API 18: drv8874_reset_diagnostics
+ * ========================================================================= */
+
 drv8874_result_t drv8874_reset_diagnostics(drv8874_t *driver)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
@@ -1024,6 +1096,10 @@ drv8874_result_t drv8874_reset_diagnostics(drv8874_t *driver)
     driver->diagnostics = cleared;
     return DRV8874_RESULT_OK;
 }
+
+/* =========================================================================
+ * API 19: drv8874_get_capabilities
+ * ========================================================================= */
 
 drv8874_result_t drv8874_get_capabilities(
     const drv8874_t *driver,

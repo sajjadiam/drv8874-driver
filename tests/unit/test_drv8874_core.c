@@ -1,6 +1,5 @@
-/* Portable DRV8874 core tests: no STM32 HAL, GPIO, timer, or real drive.
- * Each --list scenario is executed in a fresh host process by CI.
- */
+/** @file test_drv8874_core.c @brief Host tests for the portable DRV8874 core. */
+/* Each named scenario executes in a fresh host process; no physical hardware is involved. */
 #include "drv8874.h"
 #include <assert.h>
 #include <stdbool.h>
@@ -22,6 +21,7 @@ typedef struct {
     uint32_t current_ma;
 } fake_port_t;
 
+/* Capture both input commands or inject a port failure. */
 static drv8874_port_result_t fake_apply(
     void *context,
     const drv8874_input_command_t *input1,
@@ -29,7 +29,7 @@ static drv8874_port_result_t fake_apply(
 {
     fake_port_t *const port = (fake_port_t *)context;
     port->input_calls++;
-    if(port->fail_inputs) {
+    if (port->fail_inputs) {
         return DRV8874_PORT_ERROR;
     }
     port->inputs[DRV8874_INPUT_1] = *input1;
@@ -37,38 +37,42 @@ static drv8874_port_result_t fake_apply(
     return DRV8874_PORT_OK;
 }
 
+/* Record sleep requests or inject an I/O failure. */
 static drv8874_port_result_t fake_sleep(void *context, bool sleep_requested)
 {
     fake_port_t *const port = (fake_port_t *)context;
     port->sleep_calls++;
-    if(port->fail_sleep) {
+    if (port->fail_sleep) {
         return DRV8874_PORT_ERROR;
     }
     port->sleeping = sleep_requested;
     return DRV8874_PORT_OK;
 }
 
+/* Return the simulated active-low fault state. */
 static drv8874_port_result_t fake_fault(void *context, bool *active)
 {
     fake_port_t *const port = (fake_port_t *)context;
     port->fault_reads++;
-    if(port->fail_fault_read) {
+    if (port->fail_fault_read) {
         return DRV8874_PORT_ERROR;
     }
     *active = port->fault_active;
     return DRV8874_PORT_OK;
 }
 
+/* Supply calibrated mock current or an injected failure. */
 static drv8874_port_result_t fake_current(void *context, uint32_t *current_ma)
 {
     fake_port_t *const port = (fake_port_t *)context;
-    if(port->fail_current_read) {
+    if (port->fail_current_read) {
         return DRV8874_PORT_ERROR;
     }
     *current_ma = port->current_ma;
     return DRV8874_PORT_OK;
 }
 
+/* Construct the PH/EN fixture with the fake hardware port. */
 static drv8874_config_t ph_en_config(fake_port_t *port)
 {
     drv8874_config_t cfg = {0};
@@ -87,6 +91,7 @@ static drv8874_config_t ph_en_config(fake_port_t *port)
     return cfg;
 }
 
+/* Assert the software and mock port agree on the sleep-safe state. */
 static void check_sleep_safe(const drv8874_t *driver, const fake_port_t *port)
 {
     drv8874_snapshot_t snap;
@@ -100,6 +105,7 @@ static void check_sleep_safe(const drv8874_t *driver, const fake_port_t *port)
     assert(port->inputs[DRV8874_INPUT_2].duty == 0U);
 }
 
+/* Initialize a fresh instance with the default mock configuration. */
 static void init_clean(drv8874_t *driver, fake_port_t *port)
 {
     const drv8874_config_t cfg = ph_en_config(port);
@@ -107,6 +113,7 @@ static void init_clean(drv8874_t *driver, fake_port_t *port)
     check_sleep_safe(driver, port);
 }
 
+/* Advance the fixture through its non-blocking wake deadline. */
 static void wake_ready(drv8874_t *driver)
 {
     assert(drv8874_wake(driver, 1000U) == DRV8874_RESULT_ACCEPTED);
@@ -114,6 +121,7 @@ static void wake_ready(drv8874_t *driver)
     assert(drv8874_service(driver, 2000U) == DRV8874_RESULT_OK);
 }
 
+/* Prepare a running fixture with an observed and latched fault. */
 static void start_latched_fault(drv8874_t *driver, fake_port_t *port)
 {
     init_clean(driver, port);
@@ -130,6 +138,7 @@ static void start_latched_fault(drv8874_t *driver, fake_port_t *port)
     assert(driver->fault_latched);
 }
 
+/* Verify initialization guards and instance ownership. */
 static void test_init_guards(void)
 {
     fake_port_t port = {0};
@@ -150,6 +159,7 @@ static void test_init_guards(void)
     assert(drv8874_get_schedule(&driver, NULL) == DRV8874_RESULT_NULL_ARGUMENT);
 }
 
+/* Reject incompatible configuration and capability combinations. */
 static void test_bad_configs(void)
 {
     fake_port_t port = {0};
@@ -178,6 +188,7 @@ static void test_bad_configs(void)
     check_sleep_safe(&driver, &port);
 }
 
+/* Exercise initialization failures from the hardware port. */
 static void test_init_port_failures(void)
 {
     fake_port_t port = {0};
@@ -200,6 +211,7 @@ static void test_init_port_failures(void)
     check_sleep_safe(&driver, &port);
 }
 
+/* Exercise wake, directional drive and explicit stop operations. */
 static void test_wake_drive_stop(void)
 {
     fake_port_t port = {0};
@@ -243,6 +255,7 @@ static void test_wake_drive_stop(void)
     assert(events == DRV8874_EVENT_NONE);
 }
 
+/* Verify error propagation for rejected hardware commands. */
 static void test_command_port_errors(void)
 {
     fake_port_t port = {0};
@@ -280,6 +293,7 @@ static void test_command_port_errors(void)
     assert(diag.io_error_count >= 2U);
 }
 
+/* Exercise latched fault recovery without automatic motion restart. */
 static void test_fault_and_manual_recovery(void)
 {
     fake_port_t port = {0};
@@ -313,6 +327,7 @@ static void test_fault_and_manual_recovery(void)
     assert(diag.recovery_attempt_count == 1U && diag.recovery_success_count == 1U);
 }
 
+/* Reject recovery when a fault reasserts. */
 static void test_recovery_fault_reasserted(void)
 {
     fake_port_t port = {0};
@@ -331,6 +346,7 @@ static void test_recovery_fault_reasserted(void)
     assert(port.sleeping);
 }
 
+/* Exercise hardware I/O failures during recovery. */
 static void test_recovery_io_failures(void)
 {
     fake_port_t port = {0};
@@ -354,6 +370,7 @@ static void test_recovery_io_failures(void)
     assert(diag.recovery_success_count == 0U);
 }
 
+/* Verify fault handling while the device is sleeping. */
 static void test_fault_while_sleeping(void)
 {
     fake_port_t port = {0};
@@ -372,6 +389,7 @@ static void test_fault_while_sleeping(void)
     check_sleep_safe(&driver, &port);
 }
 
+/* Verify wake deadlines across the uint32_t counter wrap. */
 static void test_wake_wraparound(void)
 {
     fake_port_t port = {0};
@@ -386,6 +404,7 @@ static void test_wake_wraparound(void)
     assert(driver.runtime_state == DRV8874_STATE_IDLE_BRAKE);
 }
 
+/* Exercise PWM-mode command mapping. */
 static void test_pwm_mode(void)
 {
     fake_port_t port = {0};
@@ -418,6 +437,7 @@ static void test_pwm_mode(void)
     assert(driver.fault_latched && driver.runtime_state == DRV8874_STATE_FAULT);
 }
 
+/* Exercise independent half-bridge command mapping. */
 static void test_independent_mode(void)
 {
     fake_port_t port = {0};
@@ -447,6 +467,7 @@ static void test_independent_mode(void)
     assert(port.inputs[DRV8874_INPUT_2].kind == DRV8874_INPUT_LOW);
 }
 
+/* Verify current reporting and event consumption. */
 static void test_current_and_events(void)
 {
     fake_port_t port = {0};
@@ -503,6 +524,7 @@ static void test_init_active_fault(void)
     check_sleep_safe(&driver, &port);
 }
 
+/* Exercise the sleep callback failure during wake. */
 static void test_wake_sleep_callback_error(void)
 {
     fake_port_t port = {0};
@@ -526,6 +548,7 @@ static void test_wake_sleep_callback_error(void)
     assert(!schedule.deadline_valid);
 }
 
+/* Verify the observed fault remains visible on safe-action failure. */
 static void test_fault_action_callback_error(void)
 {
     fake_port_t port = {0};
@@ -556,6 +579,7 @@ static void test_fault_action_callback_error(void)
     assert(snap.fault_latched);
 }
 
+/* Exercise safe-input application failure during recovery. */
 static void test_recovery_safe_inputs_error(void)
 {
     fake_port_t port = {0};
@@ -574,6 +598,7 @@ static void test_recovery_safe_inputs_error(void)
     assert(drv8874_clear_fault_latch(&driver) == DRV8874_RESULT_INVALID_STATE);
 }
 
+/* Reject unavailable current reads and invalid getter arguments. */
 static void test_current_unsupported_and_null_getters(void)
 {
     fake_port_t port = {0};
@@ -608,6 +633,7 @@ static void test_current_unsupported_and_null_getters(void)
     assert(diag.io_error_count == 0U);
 }
 
+/* Reject invalid half-bridge commands and propagate port errors. */
 static void test_independent_argument_and_port_errors(void)
 {
     fake_port_t port = {0};
@@ -646,6 +672,7 @@ static void test_independent_argument_and_port_errors(void)
            == DRV8874_RESULT_FAULT_ACTIVE);
 }
 
+/* Exercise a valid deadline equal to zero after counter wrap. */
 static void test_zero_deadline(void)
 {
     fake_port_t port = {0};
@@ -662,6 +689,7 @@ static void test_zero_deadline(void)
            == DRV8874_RESULT_INVALID_STATE);
 }
 
+/* Document the limitation of faults that are never sampled. */
 static void test_unsampled_short_fault(void)
 {
     fake_port_t port = {0};
@@ -680,6 +708,7 @@ static void test_unsampled_short_fault(void)
     assert(snap.state == DRV8874_STATE_IDLE_BRAKE);
 }
 
+/* Reject additional invalid mode combinations. */
 static void test_more_invalid_config_modes(void)
 {
     fake_port_t port = {0};
@@ -773,6 +802,7 @@ static void test_config_validation_matrix(void)
     check_sleep_safe(&driver, &port);
 }
 
+/* Exercise inconsistent instance state and lifecycle guards. */
 static void test_instance_guard_matrix(void)
 {
     fake_port_t port = {0};
@@ -867,13 +897,13 @@ static const test_entry_t tests[] = {
 int main(int argc, char **argv)
 {
     size_t i;
-    if(argc != 2) {
+    if (argc != 2) {
         return 2;
     }
-    for(i = 0U; i < sizeof(tests) / sizeof(tests[0]); ++i) {
-        if(strcmp(argv[1], "--list") == 0) {
+    for (i = 0U; i < sizeof(tests) / sizeof(tests[0]); ++i) {
+        if (strcmp(argv[1], "--list") == 0) {
             puts(tests[i].name);
-        } else if(strcmp(argv[1], tests[i].name) == 0) {
+        } else if (strcmp(argv[1], tests[i].name) == 0) {
             tests[i].run();
             printf("PASS %s\n", tests[i].name);
             return 0;

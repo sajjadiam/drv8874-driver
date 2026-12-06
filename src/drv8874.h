@@ -5,53 +5,31 @@
  * @details
  * Owns device-level state, command validation, fault latching, deadlines and
  * diagnostics. Hardware access is delegated to port callbacks; system motion
- * authority remains with Motor Control and Fault Manager.
+ * authority remains with the application.
  *
  * Instances and port contexts are caller-owned. All API calls and callbacks
  * run in serialized application context; no internal ISR synchronization is
  * provided. Callbacks must be bounded and must not re-enter the core.
  *
- * Project policy intentionally excludes automatic fault recovery. A cleared
+ * The baseline intentionally excludes automatic fault recovery. A cleared
  * nFAULT level does not authorize motion until explicit system recovery and
  * latch-clear policy has completed. Software state and accepted commands do
  * not establish mechanical standstill or independently verify motor outputs.
  */
-#ifndef DRV8874_H_
-#define DRV8874_H_
+#ifndef DRV8874_H
+#define DRV8874_H
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "drv8874_config.h"
+#include "drv8874_port.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/** @brief Portable driver API major version. */
-#define DRV8874_API_VERSION_MAJOR (2U)
-/** @brief Portable driver API minor version. */
-#define DRV8874_API_VERSION_MINOR (0U)
-/** @brief Maximum normalized duty representing 100.00 percent. */
-#define DRV8874_DUTY_MAX           (10000U)
-/** @brief Zero initializer for a portable driver instance. */
-#define DRV8874_INSTANCE_INITIALIZER {0}
-
-/** @brief Normalized PWM duty type in the range 0..DRV8874_DUTY_MAX. */
-typedef uint16_t drv8874_duty_t;
-/** @brief Bitmask type describing hardware-port capabilities. */
-typedef uint32_t drv8874_capabilities_t;
 /** @brief Bitmask type for driver-generated pending events. */
 typedef uint32_t drv8874_events_t;
-
-/** @brief Port can generate PWM on DRV8874 IN1. */
-#define DRV8874_CAP_PWM_IN1       (1UL << 0)
-/** @brief Port can generate PWM on DRV8874 IN2. */
-#define DRV8874_CAP_PWM_IN2       (1UL << 1)
-/** @brief Port can actively control nSLEEP. */
-#define DRV8874_CAP_SLEEP_CONTROL (1UL << 2)
-/** @brief Port can read active-low nFAULT state. */
-#define DRV8874_CAP_FAULT_READ    (1UL << 3)
-/** @brief Port can provide calibrated motor current in milliamps. */
-#define DRV8874_CAP_CURRENT_READ  (1UL << 4)
 
 /** @brief No pending events. */
 #define DRV8874_EVENT_NONE               (0UL)
@@ -86,13 +64,6 @@ typedef enum {
     DRV8874_RESULT_FAULT_ACTIVE /**< Driver fault is active or blocks requested action. */
 } drv8874_result_t;
 
-/** @brief Result contract implemented by platform-port callbacks. */
-typedef enum {
-    DRV8874_PORT_OK = 0, /**< Port operation completed successfully. */
-    DRV8874_PORT_UNSUPPORTED, /**< Requested hardware operation is unavailable. */
-    DRV8874_PORT_ERROR /**< Platform hardware/I/O operation failed. */
-} drv8874_port_result_t;
-
 /** @brief DRV8874 input-control mode selected for portable command mapping. */
 typedef enum {
     DRV8874_CONTROL_PH_EN = 0, /**< PH/EN mode: one direction GPIO plus one enable/PWM input. */
@@ -122,27 +93,6 @@ typedef enum {
     DRV8874_DIRECTION_COUNT /**< Number of directions; not a command. */
 } drv8874_direction_t;
 
-/** @brief Logical DRV8874 input index. */
-typedef enum {
-    DRV8874_INPUT_1 = 0, /**< IN1 input. */
-    DRV8874_INPUT_2, /**< IN2 input. */
-    DRV8874_INPUT_COUNT /**< Number of logical inputs. */
-} drv8874_input_t;
-
-/** @brief Low-level command kind assigned to one logical driver input. */
-typedef enum {
-    DRV8874_INPUT_LOW = 0, /**< Force static logic low. */
-    DRV8874_INPUT_HIGH, /**< Force static logic high. */
-    DRV8874_INPUT_PWM, /**< Apply normalized PWM duty. */
-    DRV8874_INPUT_KIND_COUNT /**< Sentinel; not an input command. */
-} drv8874_input_kind_t;
-
-/** @brief Portable command for a single DRV8874 input. */
-typedef struct {
-    drv8874_input_kind_t kind; /**< Static-low, static-high, or PWM command kind. */
-    drv8874_duty_t duty; /**< PWM duty when kind is DRV8874_INPUT_PWM; otherwise zero. */
-} drv8874_input_command_t;
-
 /** @brief Driver-side action used at initialization and on observed fault. */
 typedef enum {
     DRV8874_SAFE_SLEEP = 0, /**< Assert nSLEEP and remove drive. */
@@ -153,9 +103,9 @@ typedef enum {
 } drv8874_safe_action_t;
 
 /**
- * @brief Fault-monitor policy supported by the project-specific internal copy.
+ * @brief Fault-monitor policy supported by the portable driver.
  *
- * @details Automatic retry is intentionally absent. Version 0 uses explicit
+ * @details Automatic retry is intentionally absent. The baseline uses explicit
  * manual recovery so a physical nFAULT clear cannot restart motion by itself.
  */
 typedef enum {
@@ -184,59 +134,6 @@ typedef struct {
     drv8874_half_bridge_command_kind_t kind; /**< Requested half-bridge behavior. */
     drv8874_duty_t duty; /**< PWM duty when kind is DRV8874_HALF_BRIDGE_PWM. */
 } drv8874_half_bridge_command_t;
-
-/**
- * @brief Apply both logical input commands in a hardware-safe order.
- * @note One callback is not a guarantee of simultaneous hardware writes.
- * @param[in,out] context Opaque port context; may reference mutable hardware state.
- * @param[in] input1 Command for IN1.
- * @param[in] input2 Command for IN2.
- * @return Platform result.
- */
-typedef drv8874_port_result_t (*drv8874_apply_inputs_fn)(
-    void *context,
-    const drv8874_input_command_t *input1,
-    const drv8874_input_command_t *input2
-);
-
-/**
- * @brief Platform callback controlling nSLEEP.
- * @param[in,out] context Opaque port context.
- * @param[in] sleep_requested true to assert sleep, false to release sleep.
- * @return Platform result.
- */
-typedef drv8874_port_result_t (*drv8874_set_sleep_fn)(void *context, bool sleep_requested);
-
-/**
- * @brief Platform callback sampling physical driver fault state.
- * @param[in,out] context Opaque port context.
- * @param[out] fault_active On success, true if the active-low nFAULT is asserted.
- * @return Platform result.
- */
-typedef drv8874_port_result_t (*drv8874_read_fault_fn)(void *context, bool *fault_active);
-
-/**
- * @brief Optional platform callback supplying calibrated motor current.
- * @param[in,out] context Opaque port context.
- * @param[out] current_ma Current in milliamps on success.
- * @return Platform result.
- */
-typedef drv8874_port_result_t (*drv8874_read_current_ma_fn)(void *context, uint32_t *current_ma);
-
-/**
- * @brief Hardware abstraction supplied to the portable driver core.
- * @note The borrowed context must remain valid for the instance lifetime.
- * Optional callback presence must match its capability bit.
- */
-typedef struct {
-    void *context; /**< Opaque context forwarded to all callbacks. */
-    drv8874_capabilities_t capabilities; /**< Bitmask of supported hardware operations. */
-    drv8874_apply_inputs_fn apply_inputs; /**< Required input-application callback. */
-    drv8874_set_sleep_fn set_sleep; /**< Optional nSLEEP callback when capability is present. */
-    /** @brief Optional nFAULT read callback when capability is present. */
-    drv8874_read_fault_fn read_fault;
-    drv8874_read_current_ma_fn read_current_ma; /**< Optional calibrated-current callback. */
-} drv8874_port_t;
 
 /**
  * @brief Configuration copied into a driver instance at initialization.
@@ -316,16 +213,6 @@ typedef struct {
 drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config);
 
 /**
- * @brief Advance pending wake or recovery without waiting.
- * @param[in,out] driver Initialized driver instance.
- * @param[in] now_us Current monotonic microsecond tick, modulo 2^32.
- * @return OK, IN_PROGRESS, FAULT_ACTIVE, or a validation/port error.
- * @note This does not continuously sample nFAULT; recovery samples it at its deadline.
- * @note The caller must service deadlines within the wrap-safe half-range.
- */
-drv8874_result_t drv8874_service(drv8874_t *driver, uint32_t now_us);
-
-/**
  * @brief Start the non-blocking wake transition from SLEEPING.
  * @param[in,out] driver Initialized driver instance.
  * @param[in] now_us Current monotonic microsecond tick.
@@ -334,6 +221,16 @@ drv8874_result_t drv8874_service(drv8874_t *driver, uint32_t now_us);
  * @note Completion is reported by service; acceptance is not drive authorization.
  */
 drv8874_result_t drv8874_wake(drv8874_t *driver, uint32_t now_us);
+
+/**
+ * @brief Advance pending wake or recovery without waiting.
+ * @param[in,out] driver Initialized driver instance.
+ * @param[in] now_us Current monotonic microsecond tick, modulo 2^32.
+ * @return OK, IN_PROGRESS, FAULT_ACTIVE, or a validation/port error.
+ * @note This does not continuously sample nFAULT; recovery samples it at its deadline.
+ * @note The caller must service deadlines within the wrap-safe half-range.
+ */
+drv8874_result_t drv8874_service(drv8874_t *driver, uint32_t now_us);
 
 /**
  * @brief Apply sleep-safe action and cancel a pending deadline on success.
@@ -491,4 +388,4 @@ drv8874_result_t drv8874_get_capabilities(
 }
 #endif
 
-#endif /* DRV8874_H_ */
+#endif /* DRV8874_H */
