@@ -54,6 +54,17 @@ README.md
 
 The core headers and implementation reside together in `src/`. See [coding guidelines](docs/CODING_GUIDELINES.md).
 
+## Host C11 checks
+
+Run the same strict-warning and undefined-behavior checks used by GitHub Actions:
+
+```sh
+CC=gcc bash tests/run_host_tests.sh
+CC=clang bash tests/run_host_tests.sh
+```
+
+Each named scenario is executed in a fresh process. Core headers are also compiled independently. See [coding review](docs/CODE_REVIEW.md) for baseline exceptions.
+
 ## Host test build
 
 A proposed standalone GCC command, from the repository root:
@@ -67,7 +78,7 @@ for scenario in $(./test_drv8874_core --list); do
 done
 ```
 
-The STM32 adapter requires matching STM32G030 CMSIS device headers and board peripheral configuration; it is not included in the host build. Use the test program's listed scenario names to execute individual tests. The imported baseline has not been built or tested again in this repository.
+The STM32 adapter requires matching STM32G030 CMSIS device headers and board peripheral configuration; it is not included in the host build. Use the test program's listed scenario names to execute individual tests. The workflow reports actual host build and test results. Hardware validation and the STM32 target build remain separate.
 
 ## Development roadmap
 

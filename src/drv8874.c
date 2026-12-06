@@ -514,12 +514,65 @@ drv8874_result_t drv8874_wake(drv8874_t *driver, uint32_t now_us)
  * API 03: drv8874_service
  * ========================================================================= */
 
+/* Complete a pending manual recovery without clearing the historical fault latch. */
+static drv8874_result_t drv8874_service_recovery(drv8874_t *driver, uint32_t now_us)
+{
+    drv8874_result_t result;
+    drv8874_safe_action_effect_t effect;
+    bool fault_active;
+
+    if (!drv8874_deadline_reached(now_us, driver->next_deadline_us)) {
+        return DRV8874_RESULT_IN_PROGRESS;
+    }
+
+    result = drv8874_read_fault_level(driver, &fault_active);
+    if (result != DRV8874_RESULT_OK) {
+        driver->deadline_valid = false;
+        driver->next_deadline_us = 0U;
+        drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
+        return result;
+    }
+
+    result = drv8874_handle_fault_sample(driver, fault_active, now_us);
+    if (result == DRV8874_RESULT_FAULT_ACTIVE) {
+        driver->deadline_valid = false;
+        driver->next_deadline_us = 0U;
+        drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
+        return result;
+    }
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
+
+    result = drv8874_apply_safe_action(
+        &driver->config,
+        driver->config.initial_action,
+        &effect
+    );
+    if (result != DRV8874_RESULT_OK) {
+        driver->deadline_valid = false;
+        driver->next_deadline_us = 0U;
+        drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
+        return drv8874_record_runtime_error(driver, result);
+    }
+
+    /* Recovery restores the initial action without clearing the fault latch. */
+    drv8874_commit_safe_effect(driver, &effect);
+    driver->deadline_valid = false;
+    driver->next_deadline_us = 0U;
+    drv8874_increment_saturated(&driver->diagnostics.recovery_success_count);
+    drv8874_transition_state(
+        driver,
+        effect.state,
+        DRV8874_EVENT_RECOVERY_SUCCEEDED
+    );
+    return DRV8874_RESULT_OK;
+}
+
 drv8874_result_t drv8874_service(drv8874_t *driver, uint32_t now_us)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
-    drv8874_safe_action_effect_t effect;
     drv8874_state_t awake_state;
-    bool fault_active;
 
     if (result != DRV8874_RESULT_OK) {
         return result;
@@ -542,52 +595,7 @@ drv8874_result_t drv8874_service(drv8874_t *driver, uint32_t now_us)
             return DRV8874_RESULT_OK;
 
         case DRV8874_STATE_RECOVERING:
-            if (!drv8874_deadline_reached(now_us, driver->next_deadline_us)) {
-                return DRV8874_RESULT_IN_PROGRESS;
-            }
-
-            result = drv8874_read_fault_level(driver, &fault_active);
-            if (result != DRV8874_RESULT_OK) {
-                driver->deadline_valid = false;
-                driver->next_deadline_us = 0U;
-                drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
-                return result;
-            }
-
-            result = drv8874_handle_fault_sample(driver, fault_active, now_us);
-            if (result == DRV8874_RESULT_FAULT_ACTIVE) {
-                driver->deadline_valid = false;
-                driver->next_deadline_us = 0U;
-                drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
-                return result;
-            }
-            if (result != DRV8874_RESULT_OK) {
-                return result;
-            }
-
-            result = drv8874_apply_safe_action(
-                &driver->config,
-                driver->config.initial_action,
-                &effect
-            );
-            if (result != DRV8874_RESULT_OK) {
-                driver->deadline_valid = false;
-                driver->next_deadline_us = 0U;
-                drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
-                return drv8874_record_runtime_error(driver, result);
-            }
-
-            /* Recovery restores the initial action without clearing the fault latch. */
-            drv8874_commit_safe_effect(driver, &effect);
-            driver->deadline_valid = false;
-            driver->next_deadline_us = 0U;
-            drv8874_increment_saturated(&driver->diagnostics.recovery_success_count);
-            drv8874_transition_state(
-                driver,
-                effect.state,
-                DRV8874_EVENT_RECOVERY_SUCCEEDED
-            );
-            return DRV8874_RESULT_OK;
+            return drv8874_service_recovery(driver, now_us);
 
         case DRV8874_STATE_FAULT:
             return driver->fault_active ? DRV8874_RESULT_FAULT_ACTIVE : DRV8874_RESULT_OK;

@@ -1,0 +1,26 @@
+name: Host C11 checks
+
+on:
+  push:
+    paths: ['src/**', 'tests/**', '.github/workflows/host.yml']
+  pull_request:
+    paths: ['src/**', 'tests/**', '.github/workflows/host.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check standalone headers and run host scenarios
+        shell: bash
+        env:
+          CC: ${{ matrix.cc }}
+        run: bash tests/run_host_tests.sh

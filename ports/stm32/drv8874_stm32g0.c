@@ -233,11 +233,42 @@ static bool drv8874_stm32g0_gated_endpoint_safe_at_bind(
            (*compare_register == 0U);
 }
 
-/* Reject conflicting resources and inconsistent optional callbacks before binding. */
-static drv8874_result_t drv8874_stm32g0_validate_config(const drv8874_stm32g0_config_t *config)
+/* Reject GPIO input endpoints that alias the sleep or fault signal. */
+static drv8874_result_t drv8874_stm32g0_validate_signal_aliases(
+    const drv8874_stm32g0_config_t *config
+)
 {
     unsigned int index;
 
+    for (index = 0U; index < (unsigned int)DRV8874_INPUT_COUNT; index++) {
+        const drv8874_stm32g0_input_endpoint_t *endpoint = &config->inputs[index];
+
+        if (endpoint->kind == DRV8874_STM32G0_ENDPOINT_GPIO) {
+            if ((!drv8874_stm32g0_gpio_absent(&config->sleep) &&
+                drv8874_stm32g0_same_gpio(
+                    endpoint->resource.gpio.port,
+                    endpoint->resource.gpio.pin_mask,
+                    config->sleep.port,
+                    config->sleep.pin_mask
+                )) ||
+               (!drv8874_stm32g0_gpio_absent(&config->fault) &&
+                drv8874_stm32g0_same_gpio(
+                    endpoint->resource.gpio.port,
+                    endpoint->resource.gpio.pin_mask,
+                    config->fault.port,
+                    config->fault.pin_mask
+                ))) {
+                return DRV8874_RESULT_INVALID_ARGUMENT;
+            }
+        }
+    }
+
+    return DRV8874_RESULT_OK;
+}
+
+/* Reject conflicting resources and inconsistent optional callbacks before binding. */
+static drv8874_result_t drv8874_stm32g0_validate_config(const drv8874_stm32g0_config_t *config)
+{
     if (config == NULL) {
         return DRV8874_RESULT_NULL_ARGUMENT;
     }
@@ -287,27 +318,8 @@ static drv8874_result_t drv8874_stm32g0_validate_config(const drv8874_stm32g0_co
         return DRV8874_RESULT_INVALID_ARGUMENT;
     }
 
-    for (index = 0U; index < (unsigned int)DRV8874_INPUT_COUNT; index++) {
-        const drv8874_stm32g0_input_endpoint_t *endpoint = &config->inputs[index];
-
-        if (endpoint->kind == DRV8874_STM32G0_ENDPOINT_GPIO) {
-            if ((!drv8874_stm32g0_gpio_absent(&config->sleep) &&
-                drv8874_stm32g0_same_gpio(
-                    endpoint->resource.gpio.port,
-                    endpoint->resource.gpio.pin_mask,
-                    config->sleep.port,
-                    config->sleep.pin_mask
-                )) ||
-               (!drv8874_stm32g0_gpio_absent(&config->fault) &&
-                drv8874_stm32g0_same_gpio(
-                    endpoint->resource.gpio.port,
-                    endpoint->resource.gpio.pin_mask,
-                    config->fault.port,
-                    config->fault.pin_mask
-                ))) {
-                return DRV8874_RESULT_INVALID_ARGUMENT;
-            }
-        }
+    if (drv8874_stm32g0_validate_signal_aliases(config) != DRV8874_RESULT_OK) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
     }
 
     if ((config->current.read_current_ma == NULL) &&
