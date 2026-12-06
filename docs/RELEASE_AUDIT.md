@@ -1,4 +1,10 @@
-# Release candidate audit — stabilization pass 1
+# Release candidate audit — API 10.1 status and historical passes
+
+## Current disposition — 2026-12-06
+
+Exact tested source revision `6304c1d1da5d4a44a26e3ebf1a0b9c72335456e2`: [Host CI](https://github.com/sajjadiam/drv8874-driver/actions/runs/47654543015) 65/65 per compiler; [STM32 CI](https://github.com/sajjadiam/drv8874-driver/actions/runs/47654543024) 17/17 groups per compiler and successful ARM object compilation; [GCC analyzer](https://github.com/sajjadiam/drv8874-driver/actions/runs/47654543125) PASS. Six jobs successful, 164 scenario/group executions. RC01 and RC03–RC06 software regression evidence verified; RC10 software policy and end-to-end tests verified. RC02 and RC07–RC10 physical qualification remain open. H01–H12 NOT_RUN. Linked target image and worst-case stack not validated. License not selected. No release or hardware qualification issued. See [current README](../README.md) for the consolidated acceptance matrix. Historical sections below retain their original revision context.
+
+## Stabilization pass 1
 
 Baseline 9c2306934402ed914fd5fccd91c3bf6145514776. Host run 47643791190: 60 scenarios on each compiler. STM32 run 47643791241: nine register groups per compiler, ARM object compile success. ARM GCC 14.2.1 -Os text sizes 4755/428/2944 bytes (8127 total), zero object data/bss. Not final linked flash or runtime RAM.
 

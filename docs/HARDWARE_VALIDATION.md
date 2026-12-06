@@ -1,6 +1,6 @@
-# Hardware validation protocol — DRV8874 API 9.0
+# Hardware validation protocol — DRV8874 API 10.1
 
-Status: PROPOSED / NOT EXECUTED. Baseline: ce15795708aa7489d1f72f2a694f0d800e04b34a. Host CI 47647242237 (65 scenarios per compiler), STM32 CI 47647242190 (12 groups per compiler including integration, ARM object compile), analyzer CI 47647242240: all passed. This protocol is for an isolated low-energy bench, not an installed elevator or a safety qualification. HIL here means real-board stimulus and measurement with a repeatable procedure; an automated HIL rig is not supplied.
+Status: PROPOSED / NOT EXECUTED. Current tested source baseline: 6304c1d1da5d4a44a26e3ebf1a0b9c72335456e2. Host CI 47654543015 (65 scenarios per compiler), STM32 CI 47654543024 (17 groups per compiler including integration, ARM object compile), analyzer CI 47654543125: all passed. All H01–H12 remain NOT_RUN; no physical evidence or linked board image. This protocol is for an isolated low-energy bench, not an installed elevator or a safety qualification. HIL here means real-board stimulus and measurement with a repeatable procedure; an automated HIL rig is not supplied.
 
 ## 1. Preconditions and stop criteria
 
@@ -14,7 +14,7 @@ Current-limited isolated bench supply with appropriate regenerative handling; in
 
 ## 3. Reference limits and acceptance conventions
 
-TI SLVSF66A Rev A §6.3, §6.5 pp.5–6, §7.3.2 Tables 3–5, §7.3.3, §7.3.4, §7.4 and §§9–10. ST RM0454 timer and EXTI chapters. Recommended VM 4.5–37 V, VREF 0–3.6 V, PWM <=100 kHz, peak output <=6 A (not continuous rating). Actual approved board envelope is narrower or equal. TI tWAKE and tSLEEP maximum 1 ms under specified test conditions; tRETRY 2 ms and IPROPI tDELAY 1.6 us are typical only. Do not equate tSLEEP with mechanical standstill or current decay. Library adds a conservative >=1 ms low guard before release and >= configured wake guard after a fresh post-release service timestamp. For lower-bound timing pass only if measured interval minus uncertainty meets limit; for upper-bound timing pass only if measured interval plus uncertainty is within limit. Mark ambiguous measurements INCONCLUSIVE. For every case use PASS/FAIL/BLOCKED/NOT_RUN/NA; NA requires documented reason and excluded configuration, never blanket approval.
+TI SLVSF66A Rev A §6.3, §6.5 pp.5–6, §7.3.2 Tables 3–5, §7.3.3, §7.3.4, §7.4 and §§9–10. ST RM0454 timer and EXTI chapters. Recommended VM 4.5–37 V, VREF 0–3.6 V, PWM <=100 kHz, peak output <=6 A (not continuous rating). Actual approved board envelope is narrower or equal. TI tWAKE and tSLEEP maximum 1 ms under specified test conditions; tRETRY 2 ms and IPROPI tDELAY 1.6 us are typical only. Do not equate tSLEEP with mechanical standstill or current decay. Library adds a conservative >=1 ms low guard before release and >= configured wake guard after a fresh post-release service timestamp. For lower-bound timing pass only if measured interval minus uncertainty meets limit; for upper-bound timing pass only if measured interval plus uncertainty is within limit. For every case use PASS/FAIL/INCONCLUSIVE/BLOCKED/NOT_RUN/NA; NA requires documented reason and excluded configuration, never blanket approval.
 
 ## 4. Test matrix
 
@@ -53,4 +53,4 @@ References:
 
 ## Vendor evidence disposition
 
-See [vendor evidence review](DATASHEET_TEST_COVERAGE.md). Reuse TI intrinsic device specifications, typical waveforms and thermal simulations as appropriate; do not repeat semiconductor characterization in ordinary HIL. All board-dependent H01–H12 results remain NOT_RUN. H02 must explicitly test the startup nFAULT transient shown in TI Fig.28 (RC10); a healthy startup indication may trip the current EXTI guard. Test and resolve before guarded release; do not bypass fault monitoring.
+See [vendor evidence review](DATASHEET_TEST_COVERAGE.md). Reuse TI intrinsic device specifications, typical waveforms and thermal simulations as appropriate; do not repeat semiconductor characterization in ordinary HIL. All board-dependent H01–H12 results remain NOT_RUN. H02 and H07 must explicitly test the startup nFAULT transient shown in TI Fig.28 (RC10). Strict monitoring can reject a healthy wake; opt-in full-bridge observation captures ambiguous startup evidence and defers classification until closure. API 10.1 mock regressions passed, but the physical policy remains unqualified. Test strict and qualified observation separately: recovered indications are recorded, persistent low aborts, non-low commands remain blocked during wake, and operational edges after closure inhibit. A recovered real fault is indistinguishable from an expected pulse by nFAULT alone. H06 applies to operational capture. Do not bypass fault monitoring or independent motion protection.

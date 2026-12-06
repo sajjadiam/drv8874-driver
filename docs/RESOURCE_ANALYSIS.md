@@ -1,4 +1,10 @@
-# Resource analysis — API 9.0
+# Resource analysis — API 10.1 and historical 9.0 estimate
+
+## Current measured resources (10.1)
+
+Exact tested revision `6304c1d1da5d4a44a26e3ebf1a0b9c72335456e2`, [ARM CI](https://github.com/sajjadiam/drv8874-driver/actions/runs/47654543024), ARM GCC 14.2.1, Cortex-M0+, Thumb, -Os, freestanding, -fstack-usage. Text sizes: Core 5139, IPROPI 428, STM32 3380 B, total 8947 B; each object data/bss zero. Example compiled but excluded from library size sum. ABI sizes: Core 124, config 60, port 44, adapter 12, adapter config 72, board 48, IPROPI calibration 24, sample 20 B. Runtime instances 136 B; 208 B including stable adapter config (may reside in Flash). Embedded config and port must not be double-counted. Largest reported single frame: validate_board 104 B, IPROPI conversion 80 B, read_ipropi 72 B, apply_inputs 64 B. These are object-level measurements only. The older 9.0 call-path estimate below is not a bound for 10.1. Final linked target firmware, runtime helpers, callbacks and interrupt nesting must be assessed in H12 (NOT_RUN).
+
+## Historical 9.0 measurements and estimate
 
 Evidence: exact revision 9547835093f5da665f2ae6517b0be22652416890, [target CI](https://github.com/sajjadiam/drv8874-driver/actions/runs/47645751447), ARM GCC 14.2.1, Cortex-M0+, Thumb, -Os, freestanding, -fstack-usage. Text sizes core 4983, IPROPI 428, STM32 2976 bytes (8387 total), zero object data/bss. Not linked flash size.
 
