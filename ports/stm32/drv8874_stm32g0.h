@@ -126,6 +126,7 @@ typedef struct {
     drv8874_stm32g0_gpio_t fault; /**< Optional active-low nFAULT input. */
     drv8874_stm32g0_current_source_t current; /**< Optional calibrated-current provider. */
     bool coherent_pwm_pair; /**< Opt in to common-timer paired updates. */
+    bool exti_fault_guard; /**< Opt in to bounded-latency EXTI software inhibition. */
 } drv8874_stm32g0_config_t;
 
 /**
@@ -136,6 +137,8 @@ typedef struct {
 typedef struct {
     uint32_t signature; /**< Initialization signature used to reject invalid use. */
     const drv8874_stm32g0_config_t *config; /**< Borrowed stable configuration pointer. */
+    volatile bool guard_inhibited; /**< Protected by PRIMASK on the single core. */
+    volatile bool fault_pending; /**< Coalesced EXTI assertion mailbox. */
 } drv8874_stm32g0_adapter_t;
 
 /**
@@ -154,6 +157,9 @@ typedef struct {
  * @note Coherent pair requires two PWM channels on one gated-exclusive timer, nSLEEP,
  * no update IRQ/DMA/trigger consumers or other writers, and UDIS clear. Each pair commit
  * generates UG (resets timer phase); do not use with shared timebases.
+ * @note EXTI guard requires dedicated fault line, falling trigger, rising disabled,
+ * matching GPIO mux, IMR1 unmasked, sleep output latch low, and board IRQ routing.
+ * Start inhibited; explicit core latch clear/ACK is required before first wake.
  * @warning Binding validates and reads registers only; it does not start PWM,
  * release nSLEEP, verify physical output safety, or grant motion permission.
  */
@@ -162,6 +168,16 @@ drv8874_result_t drv8874_stm32g0_port_init(
     const drv8874_stm32g0_config_t *config,
     drv8874_port_t *port
 );
+
+/**
+ * @brief Dispatch the board-owned falling-edge EXTI IRQ for this adapter.
+ * @param[in,out] adapter Bound guarded instance.
+ * @return true if this instance's falling flag was captured and acknowledged.
+ * @note Call before any generic HAL clearing of the fault line. Other shared IRQ
+ * sources remain board-owned. No core calls or timer RMW occur in this handler.
+ * @warning Bounded software response only; not an asynchronous hardware shutdown.
+ */
+bool drv8874_stm32g0_fault_irq(drv8874_stm32g0_adapter_t *adapter);
 
 #ifdef __cplusplus
 }

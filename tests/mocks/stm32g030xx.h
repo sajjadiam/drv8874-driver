@@ -3,7 +3,7 @@
 #define STM32G030XX_H
 #include <stdint.h>
 typedef struct {
-    volatile uint32_t IDR, BSRR;
+    volatile uint32_t IDR, BSRR, ODR;
 } GPIO_TypeDef;
 typedef struct {
     volatile uint32_t CR1, DIER, SR, EGR, CCMR1, CCMR2, CCER, CNT, ARR;
@@ -31,4 +31,20 @@ extern TIM_TypeDef mock_tim1, mock_tim3, mock_tim14, mock_tim16, mock_tim17;
 #define TIM_EGR_UG UINT32_C(1)
 #define TIM_SR_UIF UINT32_C(1)
 #define TIM_BDTR_MOE UINT32_C(32768)
+typedef struct {
+    volatile uint32_t FTSR1, RTSR1, IMR1, FPR1, EXTICR[4];
+} EXTI_TypeDef;
+extern EXTI_TypeDef mock_exti;
+extern GPIO_TypeDef mock_gpioa, mock_gpiob, mock_gpioc, mock_gpiod, mock_gpiof;
+extern uint32_t mock_primask;
+#define EXTI (&mock_exti)
+#define GPIOA (&mock_gpioa)
+#define GPIOB (&mock_gpiob)
+#define GPIOC (&mock_gpioc)
+#define GPIOD (&mock_gpiod)
+#define GPIOF (&mock_gpiof)
+static inline uint32_t __get_PRIMASK(void) { return mock_primask; }
+static inline void __disable_irq(void) { mock_primask = 1U; }
+static inline void __set_PRIMASK(uint32_t value) { mock_primask = value; }
+static inline void __DSB(void) {}
 #endif

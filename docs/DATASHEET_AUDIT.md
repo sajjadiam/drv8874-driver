@@ -91,3 +91,7 @@ A01–A03 changes are documented in [LIFECYCLE_HARDENING.md](LIFECYCLE_HARDENING
 ## A11 verification increment
 
 [STM32 verification](STM32_VERIFICATION.md) adds real adapter host register checks, pinned CMSIS cross-compilation and validation/gating corrections. CI results for this increment are pending. EXTI capture, physical dominant inhibit and waveform verification remain open.
+
+## STM32 EXTI increment
+
+Optional EXTI capture and software inhibition added; host register and target CI pending. Physical response latency and external hardware dominance remain unverified.

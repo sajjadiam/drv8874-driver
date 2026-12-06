@@ -311,6 +311,36 @@ static bool drv8874_stm32g0_pair_valid(const drv8874_stm32g0_config_t *config)
            a->resource.pwm.timer->DIER == 0U;
 }
 
+/* Map the GPIO peripheral to the EXTI_EXTICR port selector (RM0454 12.5.6). */
+static uint32_t drv8874_stm32g0_exti_selector(const GPIO_TypeDef *gpio)
+{
+    if (gpio == GPIOA) { return 0U; }
+    if (gpio == GPIOB) { return 1U; }
+    if (gpio == GPIOC) { return 2U; }
+    if (gpio == GPIOD) { return 3U; }
+    if (gpio == GPIOF) { return 5U; }
+    return UINT32_MAX;
+}
+
+/* Validate already-configured EXTI routing; do not modify board IRQ configuration. */
+static bool drv8874_stm32g0_guard_valid(const drv8874_stm32g0_config_t *config)
+{
+    const uint32_t mask = config->fault.pin_mask;
+    if (drv8874_stm32g0_gpio_absent(&config->fault) ||
+        drv8874_stm32g0_gpio_absent(&config->sleep) ||
+        (config->sleep.port->ODR & config->sleep.pin_mask) != 0U) {
+        return false;
+    }
+    uint32_t index = 0U;
+    while ((mask >> index) != 1U) {
+        ++index;
+    }
+    const uint32_t selector = drv8874_stm32g0_exti_selector(config->fault.port);
+    const uint32_t mux = (EXTI->EXTICR[index / 4U] >> ((index % 4U) * 8U)) & 0xFFU;
+    return selector == mux && (EXTI->FTSR1 & mask) != 0U &&
+        (EXTI->RTSR1 & mask) == 0U && (EXTI->IMR1 & mask) != 0U;
+}
+
 /* Reject conflicting resources and inconsistent optional callbacks before binding. */
 static drv8874_result_t drv8874_stm32g0_validate_config(const drv8874_stm32g0_config_t *config)
 {
@@ -367,6 +397,10 @@ static drv8874_result_t drv8874_stm32g0_validate_config(const drv8874_stm32g0_co
         return DRV8874_RESULT_INVALID_ARGUMENT;
     }
 
+    if (config->exti_fault_guard && !drv8874_stm32g0_guard_valid(config)) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+
     if (config->coherent_pwm_pair && !drv8874_stm32g0_pair_valid(config)) {
         return DRV8874_RESULT_INVALID_ARGUMENT;
     }
@@ -393,6 +427,96 @@ static drv8874_stm32g0_adapter_t *drv8874_stm32g0_from_context(void *context)
     return adapter;
 }
 
+
+/* Save and restore the caller's interrupt mask; never unconditionally enable IRQs. */
+static uint32_t drv8874_stm32g0_guard_lock(void)
+{
+    const uint32_t saved = __get_PRIMASK();
+    __disable_irq();
+    return saved;
+}
+
+/* Finish peripheral writes before restoring interrupt delivery. */
+static void drv8874_stm32g0_guard_unlock(uint32_t saved)
+{
+    __DSB();
+    __set_PRIMASK(saved);
+}
+
+/* Inhibit through the independent nSLEEP GPIO; no timer RMW in ISR. */
+static void drv8874_stm32g0_guard_assert(drv8874_stm32g0_adapter_t *adapter)
+{
+    adapter->guard_inhibited = true;
+    const drv8874_stm32g0_gpio_t *sleep = &adapter->config->sleep;
+    sleep->port->BSRR = sleep->pin_mask << 16U;
+}
+
+/* Called with PRIMASK set. Capture hardware pending even if pin has recovered. */
+static bool drv8874_stm32g0_guard_capture(drv8874_stm32g0_adapter_t *adapter)
+{
+    const uint32_t mask = adapter->config->fault.pin_mask;
+    const bool edge = (EXTI->FPR1 & mask) != 0U;
+    const bool active = (adapter->config->fault.port->IDR & mask) == 0U;
+    if (edge || (active && !adapter->guard_inhibited)) {
+        drv8874_stm32g0_guard_assert(adapter);
+        adapter->fault_pending = true;
+    }
+    if (edge) {
+        EXTI->FPR1 = mask; /* W1C only this line; never RMW a shared pending register. */
+        __DSB();
+    }
+    return edge;
+}
+
+/* Core safe-action hook; does not manufacture an nFAULT edge. */
+static drv8874_port_result_t drv8874_stm32g0_force_inhibit(void *context)
+{
+    drv8874_stm32g0_adapter_t *adapter = drv8874_stm32g0_from_context(context);
+    if (adapter == NULL || !adapter->config->exti_fault_guard) {
+        return DRV8874_PORT_ERROR;
+    }
+    const uint32_t saved = drv8874_stm32g0_guard_lock();
+    drv8874_stm32g0_guard_assert(adapter);
+    drv8874_stm32g0_guard_unlock(saved);
+    return DRV8874_PORT_OK;
+}
+
+/* Consume only the mailbox, not the inhibition. */
+static drv8874_port_result_t drv8874_stm32g0_take_fault(void *context, bool *pending)
+{
+    drv8874_stm32g0_adapter_t *adapter = drv8874_stm32g0_from_context(context);
+    if (adapter == NULL || pending == NULL || !adapter->config->exti_fault_guard) {
+        return DRV8874_PORT_ERROR;
+    }
+    const uint32_t saved = drv8874_stm32g0_guard_lock();
+    (void)drv8874_stm32g0_guard_capture(adapter);
+    *pending = adapter->fault_pending;
+    adapter->fault_pending = false;
+    drv8874_stm32g0_guard_unlock(saved);
+    return DRV8874_PORT_OK;
+}
+
+/* Explicit ACK while sleep remains asserted. A captured or active fault wins. */
+static drv8874_port_result_t drv8874_stm32g0_rearm(void *context)
+{
+    drv8874_stm32g0_adapter_t *adapter = drv8874_stm32g0_from_context(context);
+    if (adapter == NULL || !adapter->config->exti_fault_guard) {
+        return DRV8874_PORT_ERROR;
+    }
+    const uint32_t saved = drv8874_stm32g0_guard_lock();
+    const drv8874_stm32g0_config_t *config = adapter->config;
+    (void)drv8874_stm32g0_guard_capture(adapter);
+    if (!adapter->fault_pending && drv8874_stm32g0_guard_valid(config) &&
+        (config->fault.port->IDR & config->fault.pin_mask) != 0U) {
+        adapter->guard_inhibited = false;
+        (void)drv8874_stm32g0_guard_capture(adapter);
+    } else {
+        drv8874_stm32g0_guard_assert(adapter);
+    }
+    const bool inhibited = adapter->guard_inhibited;
+    drv8874_stm32g0_guard_unlock(saved);
+    return inhibited ? DRV8874_PORT_INHIBITED : DRV8874_PORT_OK;
+}
 
 /* Validate an input command and compute its register effect without writes. */
 static drv8874_port_result_t drv8874_stm32g0_prepare_input(
@@ -687,6 +811,53 @@ static drv8874_port_result_t drv8874_stm32g0_set_sleep(void *context, bool sleep
     return DRV8874_PORT_OK;
 }
 
+/* Serialize guarded output writes; reject energizing commands while inhibited. */
+static drv8874_port_result_t drv8874_stm32g0_guarded_apply(
+    void *context,
+    const drv8874_input_command_t *input1,
+    const drv8874_input_command_t *input2
+)
+{
+    drv8874_stm32g0_adapter_t *adapter = drv8874_stm32g0_from_context(context);
+    if (adapter == NULL || input1 == NULL || input2 == NULL) {
+        return DRV8874_PORT_ERROR;
+    }
+    const uint32_t saved = drv8874_stm32g0_guard_lock();
+    (void)drv8874_stm32g0_guard_capture(adapter);
+    const bool safe_low = input1->kind == DRV8874_INPUT_LOW && input2->kind == DRV8874_INPUT_LOW;
+    drv8874_port_result_t result = DRV8874_PORT_INHIBITED;
+    if (!adapter->guard_inhibited || safe_low) {
+        result = drv8874_stm32g0_apply_inputs(context, input1, input2);
+        (void)drv8874_stm32g0_guard_capture(adapter);
+        if (!safe_low && adapter->guard_inhibited) {
+            result = DRV8874_PORT_INHIBITED;
+        }
+    }
+    drv8874_stm32g0_guard_unlock(saved);
+    return result;
+}
+
+/* Never release nSLEEP while the logical gate is latched. */
+static drv8874_port_result_t drv8874_stm32g0_guarded_sleep(void *context, bool sleep)
+{
+    drv8874_stm32g0_adapter_t *adapter = drv8874_stm32g0_from_context(context);
+    if (adapter == NULL) {
+        return DRV8874_PORT_ERROR;
+    }
+    const uint32_t saved = drv8874_stm32g0_guard_lock();
+    (void)drv8874_stm32g0_guard_capture(adapter);
+    drv8874_port_result_t result = DRV8874_PORT_INHIBITED;
+    if (sleep || !adapter->guard_inhibited) {
+        result = drv8874_stm32g0_set_sleep(context, sleep);
+        (void)drv8874_stm32g0_guard_capture(adapter);
+        if (!sleep && adapter->guard_inhibited) {
+            result = DRV8874_PORT_INHIBITED;
+        }
+    }
+    drv8874_stm32g0_guard_unlock(saved);
+    return result;
+}
+
 /* Sample active-low nFAULT through the configured GPIO input. */
 static drv8874_port_result_t drv8874_stm32g0_read_fault(void *context, bool *fault_active)
 {
@@ -774,6 +945,8 @@ drv8874_result_t drv8874_stm32g0_port_init(
 
     /* Borrow immutable configuration; no runtime copy or peripheral writes. */
     adapter->config = config;
+    adapter->guard_inhibited = config->exti_fault_guard;
+    adapter->fault_pending = false;
     adapter->signature = DRV8874_STM32G0_SIGNATURE;
 
     constructed_port.context = adapter;
@@ -807,6 +980,31 @@ drv8874_result_t drv8874_stm32g0_port_init(
         constructed_port.capabilities |= DRV8874_CAP_PWM_PAIR;
     }
 
+    if (config->exti_fault_guard) {
+        constructed_port.capabilities |= DRV8874_CAP_FAULT_GUARD;
+        constructed_port.apply_inputs = drv8874_stm32g0_guarded_apply;
+        constructed_port.set_sleep = drv8874_stm32g0_guarded_sleep;
+        constructed_port.force_inhibit = drv8874_stm32g0_force_inhibit;
+        constructed_port.take_fault = drv8874_stm32g0_take_fault;
+        constructed_port.rearm = drv8874_stm32g0_rearm;
+    }
+
     *port = constructed_port;
     return DRV8874_RESULT_OK;
+}
+
+/* =========================================================================
+ * API 02: drv8874_stm32g0_fault_irq
+ * ========================================================================= */
+
+bool drv8874_stm32g0_fault_irq(drv8874_stm32g0_adapter_t *adapter)
+{
+    if (drv8874_stm32g0_from_context(adapter) == NULL ||
+        !adapter->config->exti_fault_guard) {
+        return false;
+    }
+    const uint32_t saved = drv8874_stm32g0_guard_lock();
+    const bool captured = drv8874_stm32g0_guard_capture(adapter);
+    drv8874_stm32g0_guard_unlock(saved);
+    return captured;
 }

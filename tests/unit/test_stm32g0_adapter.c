@@ -6,6 +6,9 @@
 
 TIM_TypeDef mock_tim1, mock_tim3, mock_tim14, mock_tim16, mock_tim17;
 static GPIO_TypeDef gpio;
+EXTI_TypeDef mock_exti;
+GPIO_TypeDef mock_gpioa, mock_gpiob, mock_gpioc, mock_gpiod, mock_gpiof;
+uint32_t mock_primask;
 
 static drv8874_stm32g0_config_t fixture(TIM_TypeDef *timer)
 {
@@ -114,6 +117,57 @@ static void test_pair(void)
     assert((port.capabilities & DRV8874_CAP_FAULT_GUARD) == 0U);
 }
 
+/* Host mock records W1C writes; the test explicitly emulates their hardware effect. */
+static void test_exti_guard(void)
+{
+    drv8874_stm32g0_config_t cfg = fixture(TIM3);
+    drv8874_stm32g0_adapter_t adapter = {0};
+    drv8874_port_t port = {0};
+    const drv8874_input_command_t low = {DRV8874_INPUT_LOW, 0U};
+    const drv8874_input_command_t high = {DRV8874_INPUT_HIGH, 0U};
+    bool pending = false;
+    cfg.exti_fault_guard = true;
+    cfg.fault.port = GPIOA;
+    mock_gpioa = (GPIO_TypeDef){.IDR = 8U};
+    mock_exti = (EXTI_TypeDef){.FTSR1 = 8U, .IMR1 = 8U};
+    assert(drv8874_stm32g0_port_init(&adapter, &cfg, &port) == DRV8874_RESULT_OK);
+    assert((port.capabilities & DRV8874_CAP_FAULT_GUARD) != 0U);
+    assert(port.set_sleep(port.context, false) == DRV8874_PORT_INHIBITED);
+    assert(port.rearm(port.context) == DRV8874_PORT_OK);
+    assert(port.set_sleep(port.context, false) == DRV8874_PORT_OK);
+    mock_exti.FPR1 = 8U;
+    assert(drv8874_stm32g0_fault_irq(&adapter));
+    assert(gpio.BSRR == (4U << 16U) && adapter.guard_inhibited);
+    assert(mock_exti.FPR1 == 8U);
+    mock_exti.FPR1 = 0U;
+    assert(port.take_fault(port.context, &pending) == DRV8874_PORT_OK && pending);
+    assert(port.take_fault(port.context, &pending) == DRV8874_PORT_OK && !pending);
+    assert(port.apply_inputs(port.context, &high, &low) == DRV8874_PORT_INHIBITED);
+    assert(port.apply_inputs(port.context, &low, &low) == DRV8874_PORT_OK);
+    assert(port.set_sleep(port.context, true) == DRV8874_PORT_OK);
+    mock_gpioa.IDR = 0U;
+    assert(port.rearm(port.context) == DRV8874_PORT_INHIBITED);
+    mock_gpioa.IDR = 8U;
+    mock_primask = 1U;
+    assert(port.rearm(port.context) == DRV8874_PORT_OK);
+    assert(mock_primask == 1U);
+    mock_primask = 0U;
+}
+
+/* Refuse missing falling trigger or wrong EXTI mux. */
+static void test_exti_binding(void)
+{
+    drv8874_stm32g0_config_t cfg = fixture(TIM3);
+    drv8874_stm32g0_adapter_t adapter = {0};
+    drv8874_port_t port = {0};
+    cfg.exti_fault_guard = true;
+    cfg.fault.port = GPIOB;
+    mock_exti = (EXTI_TypeDef){.IMR1 = 8U};
+    assert(drv8874_stm32g0_port_init(&adapter, &cfg, &port) == DRV8874_RESULT_INVALID_ARGUMENT);
+    mock_exti.FTSR1 = 8U;
+    assert(drv8874_stm32g0_port_init(&adapter, &cfg, &port) == DRV8874_RESULT_INVALID_ARGUMENT);
+}
+
 int main(void)
 {
     test_binding();
@@ -123,6 +177,8 @@ int main(void)
     test_gate(TIM17);
     test_rejection();
     test_pair();
-    puts("PASS: STM32 register checks (7 groups)");
+    test_exti_guard();
+    test_exti_binding();
+    puts("PASS: STM32 register checks (9 groups)");
     return 0;
 }

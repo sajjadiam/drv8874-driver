@@ -4,7 +4,7 @@
 
 Portable embedded C driver for the Texas Instruments DRV8874 single H-bridge motor driver.
 
-**Status: imported development baseline (core API 7.1). Not a validated release.**
+**Status: imported development baseline (core API 8.0). Not a validated release.**
 
 The project targets all three DRV8874 hardware control modes with an MCU-independent, non-blocking core and separate platform adapters.
 
@@ -136,3 +136,7 @@ Optional `drv8874_validate_board()` and `drv8874_init_checked()` validate a decl
 ## STM32G030 verification
 
 Run `CC=gcc bash tests/run_stm32_tests.sh` or use Clang. The STM32G030 checks workflow compiles the actual adapter against register mocks and separately cross-compiles all driver translation units against pinned official CMSIS headers for Cortex-M0+. See [STM32 verification](docs/STM32_VERIFICATION.md). These checks do not qualify physical outputs or provide EXTI fault capture.
+
+## Optional STM32 EXTI guard
+
+Enable `exti_fault_guard` only after configuring the dedicated falling-edge EXTI line and board IRQ dispatch. Start with nSLEEP low; explicit latch clear is required before first wake. See [EXTI guard](docs/STM32_EXTI_GUARD.md). This is bounded-latency software inhibition, not asynchronous hardware protection. Rebuild consumers for the adapter layout change.
