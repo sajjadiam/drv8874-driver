@@ -308,6 +308,8 @@ typedef struct {
  * @param[in] config Configuration to validate and copy.
  * @return OK, FAULT_ACTIVE, or an argument, capability or port error.
  * @note FAULT_ACTIVE may indicate successful initialization with a latched fault.
+ * A guarded port starts inhibited and requires explicit clear_fault_latch before first wake,
+ * even when initialization returns OK. This startup authorization is not a physical fault event.
  * @note The port context is borrowed, not deep-copied.
  */
 drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config);

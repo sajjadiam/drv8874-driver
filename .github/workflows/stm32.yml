@@ -38,9 +38,12 @@ jobs:
         run: |
           arm-none-eabi-gcc --version
           for source in src/drv8874.c src/drv8874_ipropi.c ports/stm32/drv8874_stm32g0.c; do
-            arm-none-eabi-gcc -mcpu=cortex-m0plus -mthumb -std=c11 -Os -ffreestanding \
+            arm-none-eabi-gcc -mcpu=cortex-m0plus -mthumb -std=c11 -Os -ffreestanding -fstack-usage \
               -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror \
               -Isrc -Iports/stm32 -isystem deps/device/Include -isystem deps/core/CMSIS/Core/Include \
               -DSTM32G030xx -c "$source" -o "/tmp/$(basename "$source" .c).o"
           done
           arm-none-eabi-size /tmp/drv8874*.o
+          cat /tmp/drv8874*.su
+          arm-none-eabi-gcc -mcpu=cortex-m0plus -mthumb -std=c11 -Isrc -Iports/stm32 -isystem deps/device/Include -isystem deps/core/CMSIS/Core/Include -DSTM32G030xx -c tests/target/layout.c -o /tmp/layout.o
+          arm-none-eabi-nm -S --size-sort --radix=d /tmp/layout.o

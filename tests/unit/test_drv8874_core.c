@@ -209,6 +209,9 @@ static void init_clean(drv8874_t *driver, fake_port_t *port)
 /* Advance the fixture through its non-blocking wake deadline. */
 static void wake_ready(drv8874_t *driver)
 {
+    if ((driver->config.port.capabilities & DRV8874_CAP_FAULT_GUARD) != 0U) {
+        assert(drv8874_clear_fault_latch(driver) == DRV8874_RESULT_OK);
+    }
     assert(drv8874_wake(driver, 0U) == DRV8874_RESULT_ACCEPTED);
     assert(drv8874_service(driver, 1000U) == DRV8874_RESULT_IN_PROGRESS);
     assert(drv8874_service(driver, 1000U) == DRV8874_RESULT_IN_PROGRESS);
@@ -1728,6 +1731,33 @@ static void test_board_limits(void)
     assert(drv8874_validate_board(&cfg, &board, &info) == DRV8874_RESULT_INVALID_ARGUMENT);
 }
 
+/* Guarded startup cannot accept wake before the initial explicit ACK. */
+static void test_guarded_startup_ack(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    const drv8874_config_t cfg = guarded_config(&port);
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    assert(port.inhibited && port.sleeping && driver.fault_latched);
+    assert(!driver.fault_active && driver.diagnostics.fault_assertion_count == 0U);
+    assert(drv8874_wake(&driver, 0U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(!driver.deadline_valid && driver.runtime_state == DRV8874_STATE_SLEEPING);
+    wake_ready(&driver);
+    assert(!port.inhibited && !driver.fault_latched);
+}
+
+/* Failed initial inhibit leaves the instance unpublished and requests safe outputs. */
+static void test_guarded_startup_error(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    const drv8874_config_t cfg = guarded_config(&port);
+    port.fail_inhibit = true;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_IO_ERROR);
+    assert(driver.signature == 0U && port.sleeping);
+    assert(drv8874_wake(&driver, 0U) == DRV8874_RESULT_NOT_INITIALIZED);
+}
+
 typedef void (*test_fn_t)(void);
 typedef struct {
     const char *name;
@@ -1794,7 +1824,9 @@ static const test_entry_t tests[] = {
     {"board_digital", test_board_digital},
     {"board_analog", test_board_analog},
     {"board_independent", test_board_independent},
-    {"board_limits", test_board_limits}
+    {"board_limits", test_board_limits},
+    {"guarded_startup_ack", test_guarded_startup_ack},
+    {"guarded_startup_error", test_guarded_startup_error}
 };
 
 int main(int argc, char **argv)

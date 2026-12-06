@@ -4,7 +4,7 @@
 
 Portable embedded C driver for the Texas Instruments DRV8874 single H-bridge motor driver.
 
-**Status: imported development baseline (core API 8.0). Not a validated release.**
+**Status: imported development baseline (core API 8.1). Not a validated release.**
 
 The project targets all three DRV8874 hardware control modes with an MCU-independent, non-blocking core and separate platform adapters.
 
@@ -140,3 +140,7 @@ Run `CC=gcc bash tests/run_stm32_tests.sh` or use Clang. The STM32G030 checks wo
 ## Optional STM32 EXTI guard
 
 Enable `exti_fault_guard` only after configuring the dedicated falling-edge EXTI line and board IRQ dispatch. Start with nSLEEP low; explicit latch clear is required before first wake. See [EXTI guard](docs/STM32_EXTI_GUARD.md). This is bounded-latency software inhibition, not asynchronous hardware protection. Rebuild consumers for the adapter layout change.
+
+## Stabilization / release gate
+
+Guarded startup requires explicit ACK before the core accepts wake, even when init returns OK. The initialization transaction requests inhibit first. See [release audit](docs/RELEASE_AUDIT.md). Release remains blocked pending verification and hardware integration evidence. No safety certification is claimed.

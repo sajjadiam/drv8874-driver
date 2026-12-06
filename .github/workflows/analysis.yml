@@ -1,0 +1,19 @@
+name: Static analysis
+on:
+  push:
+    paths: ['src/**', 'ports/**', 'tests/**', '.github/workflows/analysis.yml']
+  pull_request:
+    paths: ['src/**', 'ports/**', 'tests/**', '.github/workflows/analysis.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gcc-analyzer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          gcc --version
+          for source in src/drv8874.c src/drv8874_ipropi.c ports/stm32/drv8874_stm32g0.c; do
+            gcc -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror -fanalyzer -Isrc -Iports/stm32 -Itests/mocks -c "$source" -o "/tmp/$(basename "$source" .c).o"
+          done

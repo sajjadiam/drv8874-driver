@@ -543,6 +543,15 @@ drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config)
         return result;
     }
 
+    if ((config->port.capabilities & DRV8874_CAP_FAULT_GUARD) != 0U) {
+        result = drv8874_map_port_result(config->port.force_inhibit(config->port.context));
+        if (result != DRV8874_RESULT_OK) {
+            (void)drv8874_apply_safe_action(config, config->fault_action, &effect);
+            drv8874_record_init_failure(driver, result, result == DRV8874_RESULT_IO_ERROR);
+            return result;
+        }
+    }
+
     result = drv8874_apply_safe_action(config, config->initial_action, &effect);
     if (result != DRV8874_RESULT_OK) {
         fallback_result = drv8874_apply_safe_action(config, config->fault_action, &effect);
@@ -580,7 +589,9 @@ drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config)
     driver->input_commands[DRV8874_INPUT_1] = effect.inputs[DRV8874_INPUT_1];
     driver->input_commands[DRV8874_INPUT_2] = effect.inputs[DRV8874_INPUT_2];
     driver->fault_active = initial_fault_active;
-    driver->fault_latched = initial_fault_active;
+    /* A guarded binding must receive explicit ACK even at healthy startup. */
+    driver->fault_latched = initial_fault_active ||
+        ((config->port.capabilities & DRV8874_CAP_FAULT_GUARD) != 0U);
     driver->output_uncertain = false;
     driver->pending_events = DRV8874_EVENT_NONE;
     driver->next_deadline_us = 0U;
