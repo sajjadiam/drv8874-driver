@@ -201,7 +201,7 @@ static void test_invalid_runtime_channel(void)
 }
 
 /* Exercise the integration example through real core and adapter callbacks. */
-static void test_integration_example(void)
+static void integration_wake_case(bool observe, bool inject, bool persistent)
 {
     motor_example_t motor = MOTOR_EXAMPLE_INITIALIZER;
     drv8874_stm32g0_config_t hw = fixture(TIM3);
@@ -220,6 +220,7 @@ static void test_integration_example(void)
         .mirror_peak_ua = 1800U
     };
     hw.exti_fault_guard = true;
+    hw.observe_wake_indications = observe;
     hw.fault.port = GPIOA;
     mock_gpioa = (GPIO_TypeDef){.IDR = 8U};
     mock_exti = (EXTI_TypeDef){.FTSR1 = 8U, .IMR1 = 8U};
@@ -230,8 +231,47 @@ static void test_integration_example(void)
     assert(drv8874_wake(&motor.driver, 0U) == DRV8874_RESULT_ACCEPTED);
     assert(motor_example_service(&motor, 999U) == DRV8874_RESULT_IN_PROGRESS);
     assert(motor_example_service(&motor, 1000U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(drv8874_drive(&motor.driver, DRV8874_DIRECTION_FORWARD, 2500U) ==
+           DRV8874_RESULT_INVALID_STATE);
+    if (inject) {
+        mock_gpioa.IDR = 0U;
+        mock_exti.FPR1 = 8U;
+        assert(motor_example_fault_irq(&motor));
+        mock_exti.FPR1 = 0U; /* emulate W1C */
+        if (!persistent) {
+            mock_gpioa.IDR = 8U;
+        }
+    }
+    if (inject && !observe) {
+        assert(motor_example_service(&motor, 1001U) == DRV8874_RESULT_FAULT_ACTIVE);
+        assert(motor.driver.fault_latched && motor.adapter.guard_inhibited);
+        assert(TIM3->CCR1 == 0U);
+        return;
+    }
     assert(motor_example_service(&motor, 1001U) == DRV8874_RESULT_IN_PROGRESS);
+    if (observe) {
+        assert(drv8874_poll_fault(&motor.driver, 2000U) == DRV8874_RESULT_IN_PROGRESS);
+    }
+    assert(motor_example_service(&motor, 3000U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(TIM3->CCR1 == 0U);
+    assert(drv8874_drive(&motor.driver, DRV8874_DIRECTION_FORWARD, 2500U) ==
+           DRV8874_RESULT_INVALID_STATE);
+    drv8874_events_t events = DRV8874_EVENT_NONE;
+    assert(drv8874_peek_events(&motor.driver, &events) == DRV8874_RESULT_OK);
+    assert((events & DRV8874_EVENT_WAKE_COMPLETED) == 0U);
+    if (persistent) {
+        assert(motor_example_service(&motor, 3001U) == DRV8874_RESULT_FAULT_ACTIVE);
+        assert(motor.driver.fault_latched && motor.adapter.guard_inhibited);
+        assert(!motor.adapter.wake_observing && TIM3->CCR1 == 0U);
+        assert(drv8874_peek_events(&motor.driver, &events) == DRV8874_RESULT_OK);
+        assert((events & DRV8874_EVENT_WAKE_COMPLETED) == 0U);
+        return;
+    }
     assert(motor_example_service(&motor, 3001U) == DRV8874_RESULT_OK);
+    assert(drv8874_peek_events(&motor.driver, &events) == DRV8874_RESULT_OK);
+    assert((events & DRV8874_EVENT_WAKE_COMPLETED) != 0U);
+    assert(((events & DRV8874_EVENT_WAKE_INDICATION) != 0U) == (inject && observe));
+    assert(!motor.adapter.wake_observing && !motor.adapter.guard_inhibited);
     assert(drv8874_drive(&motor.driver, DRV8874_DIRECTION_FORWARD, 2500U) ==
            DRV8874_RESULT_OK);
     assert(TIM3->CCR1 == 250U);
@@ -244,6 +284,27 @@ static void test_integration_example(void)
     assert(drv8874_drive(&motor.driver, DRV8874_DIRECTION_FORWARD, 2500U) ==
            DRV8874_RESULT_FAULT_ACTIVE);
 }
+
+static void test_integration_example(void)
+{
+    integration_wake_case(false, false, false);
+}
+
+static void test_integration_wake_transient(void)
+{
+    integration_wake_case(true, true, false);
+}
+
+static void test_integration_wake_strict(void)
+{
+    integration_wake_case(false, true, false);
+}
+
+static void test_integration_wake_persistent(void)
+{
+    integration_wake_case(true, true, true);
+}
+
 
 /* Exercise startup evidence on the actual adapter, without claiming physical timing. */
 static void test_wake_observation(void)
@@ -323,6 +384,9 @@ int main(void)
     test_integration_example();
     test_wake_observation();
     test_wake_persistent();
-    puts("PASS: STM32 register checks (14 groups)");
+    test_integration_wake_transient();
+    test_integration_wake_strict();
+    test_integration_wake_persistent();
+    puts("PASS: STM32 register checks (17 groups)");
     return 0;
 }

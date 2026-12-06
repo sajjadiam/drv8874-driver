@@ -69,3 +69,7 @@ Revision ce15795708aa7489d1f72f2a694f0d800e04b34a: host 47647242237, STM32 47647
 ## RC10 software increment
 
 Optional startup observation implemented; strict default retained. See [startup observation](WAKE_OBSERVATION.md). CI and physical qualification pending; RC10 remains a release blocker.
+
+## RC10 integration follow-up
+
+API 10.0 exact revision 5a81f910550c2a8099643806e97a1f558df5846d passed all three workflows (host 47650809404, STM32 47650809419, analyzer 47650809508). API 10.1 adds three end-to-end integration groups and recommends explicit board-qualified observation for full bridge; strict generic default unchanged. No production behavior/layout change. New CI pending; RC10 remains physically unqualified.
