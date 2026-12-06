@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+"${CC:-gcc}" -std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror \
+    -fsanitize=undefined -fno-sanitize-recover=all -Isrc -Iports/stm32 -Itests/mocks \
+    ports/stm32/drv8874_stm32g0.c tests/unit/test_stm32g0_adapter.c -o "$tmp/adapter"
+"$tmp/adapter"

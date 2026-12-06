@@ -87,3 +87,7 @@ A01–A03 changes are documented in [LIFECYCLE_HARDENING.md](LIFECYCLE_HARDENING
 ## A10 increment
 
 [Board configuration](BOARD_CONFIGURATION.md) adds declared strap, supply, PWM and analog topology preflight with nominal trip estimates. Physical qualification remains open; five additional host scenarios pending CI. A11 remains open.
+
+## A11 verification increment
+
+[STM32 verification](STM32_VERIFICATION.md) adds real adapter host register checks, pinned CMSIS cross-compilation and validation/gating corrections. CI results for this increment are pending. EXTI capture, physical dominant inhibit and waveform verification remain open.

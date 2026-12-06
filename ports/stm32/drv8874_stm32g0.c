@@ -118,6 +118,24 @@ static volatile uint32_t *drv8874_stm32g0_compare_register(
     }
 }
 
+/* G030 supports four channels on TIM1/TIM3 and CH1 on TIM14/16/17. */
+static bool drv8874_stm32g0_timer_channel_valid(
+    const drv8874_stm32g0_pwm_endpoint_t *pwm
+)
+{
+    if (pwm->timer == TIM1 || pwm->timer == TIM3) {
+        return (unsigned int)pwm->channel < (unsigned int)DRV8874_STM32G0_TIM_CHANNEL_COUNT;
+    }
+    return (pwm->timer == TIM14 || pwm->timer == TIM16 || pwm->timer == TIM17) &&
+           pwm->channel == DRV8874_STM32G0_TIM_CHANNEL_1;
+}
+
+/* TIM1, TIM16 and TIM17 have a main output gate. */
+static bool drv8874_stm32g0_has_moe(const TIM_TypeDef *timer)
+{
+    return timer == TIM1 || timer == TIM16 || timer == TIM17;
+}
+
 /* Check edge-aligned up-counting, active-high PWM mode 1 and preload. */
 static bool drv8874_stm32g0_pwm_mode_valid(const drv8874_stm32g0_pwm_endpoint_t *pwm)
 {
@@ -125,9 +143,11 @@ static bool drv8874_stm32g0_pwm_mode_valid(const drv8874_stm32g0_pwm_endpoint_t 
     uint32_t mode;
     uint32_t preload;
     uint32_t mode_extension;
+    uint32_t selection;
     uint32_t polarity_mask;
 
-    if ((pwm->timer->CR1 & (TIM_CR1_DIR | TIM_CR1_CMS)) != 0U) {
+    if (!drv8874_stm32g0_timer_channel_valid(pwm) ||
+        (pwm->timer->CR1 & (TIM_CR1_DIR | TIM_CR1_CMS | TIM_CR1_UDIS | TIM_CR1_OPM)) != 0U) {
         return false;
     }
 
@@ -141,24 +161,28 @@ static bool drv8874_stm32g0_pwm_mode_valid(const drv8874_stm32g0_pwm_endpoint_t 
     switch (pwm->channel) {
         case DRV8874_STM32G0_TIM_CHANNEL_1:
             ccmr = pwm->timer->CCMR1;
+            selection = (ccmr >> 0U) & 0x3U;
             mode = (ccmr >> 4U) & 0x7U;
             preload = (ccmr >> 3U) & 0x1U;
             mode_extension = (ccmr >> 16U) & 0x1U;
             break;
         case DRV8874_STM32G0_TIM_CHANNEL_2:
             ccmr = pwm->timer->CCMR1;
+            selection = (ccmr >> 8U) & 0x3U;
             mode = (ccmr >> 12U) & 0x7U;
             preload = (ccmr >> 11U) & 0x1U;
             mode_extension = (ccmr >> 24U) & 0x1U;
             break;
         case DRV8874_STM32G0_TIM_CHANNEL_3:
             ccmr = pwm->timer->CCMR2;
+            selection = (ccmr >> 0U) & 0x3U;
             mode = (ccmr >> 4U) & 0x7U;
             preload = (ccmr >> 3U) & 0x1U;
             mode_extension = (ccmr >> 16U) & 0x1U;
             break;
         case DRV8874_STM32G0_TIM_CHANNEL_4:
             ccmr = pwm->timer->CCMR2;
+            selection = (ccmr >> 8U) & 0x3U;
             mode = (ccmr >> 12U) & 0x7U;
             preload = (ccmr >> 11U) & 0x1U;
             mode_extension = (ccmr >> 24U) & 0x1U;
@@ -169,7 +193,7 @@ static bool drv8874_stm32g0_pwm_mode_valid(const drv8874_stm32g0_pwm_endpoint_t 
     }
 
     /* OCxM = 0b0110 selects PWM mode 1; OCxPE enables compare preload. */
-    return (mode == 6U) && (mode_extension == 0U) && (preload == 1U);
+    return (selection == 0U) && (mode == 6U) && (mode_extension == 0U) && (preload == 1U);
 }
 
 /* Validate GPIO or PWM resources before using their register addresses. */
@@ -227,7 +251,9 @@ static bool drv8874_stm32g0_gated_endpoint_safe_at_bind(
     );
     compare_register = drv8874_stm32g0_compare_register(endpoint);
 
-    return (channel_mask != 0U) &&
+    return (!drv8874_stm32g0_has_moe(endpoint->resource.pwm.timer) ||
+            (endpoint->resource.pwm.timer->BDTR & TIM_BDTR_MOE) == 0U) &&
+           (channel_mask != 0U) &&
            (compare_register != NULL) &&
            ((endpoint->resource.pwm.timer->CR1 & TIM_CR1_CEN) == 0U) &&
            ((endpoint->resource.pwm.timer->CCER & channel_mask) == 0U) &&
@@ -438,9 +464,9 @@ static void drv8874_stm32g0_write_input(
 /* Request a timer update to transfer preloaded compare values. */
 static void drv8874_stm32g0_force_timer_update(TIM_TypeDef *timer)
 {
-    /* UG transfers preload values; retain the existing UIF-clear sequence. */
+    /* UIF is rc_w0: write zero only to UIF; do not RMW other pending flags. */
     timer->EGR = TIM_EGR_UG;
-    timer->SR &= ~TIM_SR_UIF;
+    timer->SR = (uint32_t)~(uint32_t)TIM_SR_UIF;
 }
 
 /* Transfer zero compares before applying nonzero input effects. */
@@ -593,13 +619,13 @@ static void drv8874_stm32g0_set_managed_timer_runtime(
         timer->CNT = 0U;
         drv8874_stm32g0_force_timer_update(timer);
         timer->CCER |= channel_mask;
-        if (timer == TIM1) {
+        if (drv8874_stm32g0_has_moe(timer)) {
             timer->BDTR |= TIM_BDTR_MOE;
         }
         timer->CR1 |= TIM_CR1_CEN;
     } else {
         timer->CCER &= ~channel_mask;
-        if (timer == TIM1) {
+        if (drv8874_stm32g0_has_moe(timer)) {
             timer->BDTR &= ~TIM_BDTR_MOE;
         }
         timer->CR1 &= ~TIM_CR1_CEN;

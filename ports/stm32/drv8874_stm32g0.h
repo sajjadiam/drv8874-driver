@@ -5,7 +5,7 @@
  * @details
  * Translates portable input, sleep and fault operations into STM32G0 register
  * access. CubeMX owns initial peripheral configuration. For gated-exclusive
- * PWM, this adapter owns runtime counter/channel control, CCR and TIM1 MOE.
+ * PWM, this adapter owns runtime counter/channel control, CCR and TIM1/TIM16/TIM17 MOE.
  *
  * Motor Control owns the adapter instance. Configuration is borrowed; callbacks
  * execute in serialized application context, not as independent ISR services.
@@ -149,7 +149,8 @@ typedef struct {
  * @retval DRV8874_RESULT_ALREADY_INITIALIZED Adapter is already initialized.
  * @retval DRV8874_RESULT_INVALID_ARGUMENT Invalid signature or resource configuration.
  * @pre CubeMX peripheral setup is complete; call in application context.
- * @note For gated-exclusive PWM, CEN and selected CCxE must be clear and CCR zero.
+ * @note For gated-exclusive PWM, CEN and selected CCxE must be clear and CCR zero;
+ * MOE must also be clear on TIM1/16/17. Only G030 timer/channel mappings are supported.
  * @note Coherent pair requires two PWM channels on one gated-exclusive timer, nSLEEP,
  * no update IRQ/DMA/trigger consumers or other writers, and UDIS clear. Each pair commit
  * generates UG (resets timer phase); do not use with shared timebases.

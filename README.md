@@ -132,3 +132,7 @@ The optional `DRV8874_CAP_IPROPI_RAW` provider publishes timestamped, coherent A
 ## API 7.1 board preflight
 
 Optional `drv8874_validate_board()` and `drv8874_init_checked()` validate a declared hardware envelope before accessing the port. They do not measure actual straps, supply, clock or analog voltages. See [board configuration](docs/BOARD_CONFIGURATION.md).
+
+## STM32G030 verification
+
+Run `CC=gcc bash tests/run_stm32_tests.sh` or use Clang. The STM32G030 checks workflow compiles the actual adapter against register mocks and separately cross-compiles all driver translation units against pinned official CMSIS headers for Cortex-M0+. See [STM32 verification](docs/STM32_VERIFICATION.md). These checks do not qualify physical outputs or provide EXTI fault capture.

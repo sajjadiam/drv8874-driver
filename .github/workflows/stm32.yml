@@ -1,0 +1,46 @@
+name: STM32G030 checks
+on:
+  push:
+    paths: ['src/**', 'ports/**', 'tests/**', '.github/workflows/stm32.yml']
+  pull_request:
+    paths: ['src/**', 'ports/**', 'tests/**', '.github/workflows/stm32.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  registers:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tests/run_stm32_tests.sh
+        env:
+          CC: ${{ matrix.cc }}
+  target:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: STMicroelectronics/cmsis-device-g0
+          ref: 35e1201d4db3dbbd364b7decca957902f60bc5da
+          path: deps/device
+      - uses: actions/checkout@v4
+        with:
+          repository: ARM-software/CMSIS_5
+          ref: 2b7495b8535bdcb306dac29b9ded4cfb679d7e5c
+          path: deps/core
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-arm-none-eabi libnewlib-arm-none-eabi
+      - name: Compile Cortex-M0+ objects with official CMSIS
+        shell: bash
+        run: |
+          arm-none-eabi-gcc --version
+          for source in src/drv8874.c src/drv8874_ipropi.c ports/stm32/drv8874_stm32g0.c; do
+            arm-none-eabi-gcc -mcpu=cortex-m0plus -mthumb -std=c11 -Os -ffreestanding \
+              -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror \
+              -Isrc -Iports/stm32 -isystem deps/device/Include -isystem deps/core/CMSIS/Core/Include \
+              -DSTM32G030xx -c "$source" -o "/tmp/$(basename "$source" .c).o"
+          done
+          arm-none-eabi-size /tmp/drv8874*.o
