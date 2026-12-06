@@ -65,7 +65,11 @@ typedef enum {
     DRV8874_RESULT_UNSUPPORTED, /**< Required hardware-port capability is absent. */
     DRV8874_RESULT_IO_ERROR, /**< Hardware-port operation failed. */
     DRV8874_RESULT_TIMEOUT, /**< Bounded driver deadline failed/expired. */
-    DRV8874_RESULT_FAULT_ACTIVE /**< Driver fault is active or blocks requested action. */
+    DRV8874_RESULT_FAULT_ACTIVE, /**< Driver fault is active or blocks requested action. */
+    DRV8874_RESULT_SAMPLE_INVALID, /**< No qualified current sample or incompatible sensing path. */
+    DRV8874_RESULT_SAMPLE_STALE, /**< Acquisition age exceeds configured limit. */
+    DRV8874_RESULT_SAMPLE_SATURATED, /**< ADC/front-end clipping or outside linear voltage range. */
+    DRV8874_RESULT_SAMPLE_RANGE /**< Converted estimate exceeds representable range. */
 } drv8874_result_t;
 
 /** @brief DRV8874 input-control mode selected for portable command mapping. */
@@ -378,7 +382,8 @@ drv8874_result_t drv8874_request_recovery(drv8874_t *driver, uint32_t now_us);
  * @param[in,out] driver Initialized driver instance.
  * @param[out] current_ma Current in milliamps on success.
  * @return OK, UNSUPPORTED when absent, or a validation/port error.
- * @note Sampling validity and freshness depend on the current provider.
+ * @note Legacy provider-defined current; sampling validity and freshness depend on the provider.
+ * Prefer drv8874_read_ipropi for explicit acquisition metadata and quality validation.
  */
 drv8874_result_t drv8874_read_current_ma(drv8874_t *driver, uint32_t *current_ma);
 
@@ -462,6 +467,26 @@ drv8874_result_t drv8874_get_capabilities(
  * @note Reports the selected scheme, not actual VREF/IPROPI threshold, current or pin state.
  */
 drv8874_result_t drv8874_get_imode_info(const drv8874_t *driver, drv8874_imode_info_t *info);
+
+/**
+ * @brief Retrieve and convert a qualified, timestamped IPROPI sample.
+ * @param[in,out] driver Initialized instance in a compatible awake state.
+ * @param[in] cal Board calibration for the actual ADC acquisition chain.
+ * @param[in] now_us Current owner timestamp, same clock as ADC acquisition.
+ * @param[out] sample Written on success only.
+ * @return OK, UNSUPPORTED, SAMPLE_* or validation/port/fault error.
+ * @note This API neither requests motion nor alters PWM. A provider record newer than
+ * now_us is rejected as stale; refresh the caller timestamp and retry. Provider must
+ * invalidate old records on electrical changes, including internal protection/chopping
+ * when path qualification becomes uncertain. Snapshot state alone cannot establish
+ * physical conduction. No current sample constitutes a stop or safety proof.
+ */
+drv8874_result_t drv8874_read_ipropi(
+    drv8874_t *driver,
+    const drv8874_ipropi_calibration_t *cal,
+    uint32_t now_us,
+    drv8874_ipropi_sample_t *sample
+);
 
 #ifdef __cplusplus
 }

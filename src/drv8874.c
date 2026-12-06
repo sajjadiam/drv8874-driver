@@ -32,6 +32,8 @@ static drv8874_result_t drv8874_map_port_result(drv8874_port_result_t result)
             return DRV8874_RESULT_UNSUPPORTED;
         case DRV8874_PORT_INHIBITED:
             return DRV8874_RESULT_FAULT_ACTIVE;
+        case DRV8874_PORT_NO_SAMPLE:
+            return DRV8874_RESULT_SAMPLE_INVALID;
         case DRV8874_PORT_ERROR:
         default:
             return DRV8874_RESULT_IO_ERROR;
@@ -72,7 +74,8 @@ static drv8874_result_t drv8874_validate_config(const drv8874_config_t *config)
         DRV8874_CAP_PWM_IN2 |
         DRV8874_CAP_SLEEP_CONTROL |
         DRV8874_CAP_FAULT_READ |
-        DRV8874_CAP_CURRENT_READ | DRV8874_CAP_FAULT_GUARD | DRV8874_CAP_PWM_PAIR;
+        DRV8874_CAP_CURRENT_READ | DRV8874_CAP_FAULT_GUARD | DRV8874_CAP_PWM_PAIR |
+        DRV8874_CAP_IPROPI_RAW;
     drv8874_capabilities_t capabilities;
 
     if (config == NULL) {
@@ -106,7 +109,9 @@ static drv8874_result_t drv8874_validate_config(const drv8874_config_t *config)
        (((capabilities & DRV8874_CAP_FAULT_READ) != 0U) !=
         (config->port.read_fault != NULL)) ||
        (((capabilities & DRV8874_CAP_CURRENT_READ) != 0U) !=
-        (config->port.read_current_ma != NULL))) {
+        (config->port.read_current_ma != NULL)) ||
+       (((capabilities & DRV8874_CAP_IPROPI_RAW) != 0U) !=
+        (config->port.read_ipropi_raw != NULL))) {
         return DRV8874_RESULT_INVALID_ARGUMENT;
     }
 
@@ -1178,6 +1183,7 @@ drv8874_result_t drv8874_read_current_ma(drv8874_t *driver, uint32_t *current_ma
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
     drv8874_port_result_t port_result;
+    uint32_t value = 0U;
 
     if (result != DRV8874_RESULT_OK) {
         return result;
@@ -1192,12 +1198,13 @@ drv8874_result_t drv8874_read_current_ma(drv8874_t *driver, uint32_t *current_ma
 
     port_result = driver->config.port.read_current_ma(
         driver->config.port.context,
-        current_ma
+        &value
     );
     result = drv8874_map_port_result(port_result);
     if (result != DRV8874_RESULT_OK) {
         return drv8874_record_runtime_error(driver, result);
     }
+    *current_ma = value;
     return DRV8874_RESULT_OK;
 }
 
@@ -1417,5 +1424,90 @@ drv8874_result_t drv8874_get_imode_info(const drv8874_t *driver, drv8874_imode_i
             DRV8874_CHOPPING_CBC : DRV8874_CHOPPING_FIXED_OFF_TIME;
     }
     info->nfault_reports_chopping = info->chopping == DRV8874_CHOPPING_CBC;
+    return DRV8874_RESULT_OK;
+}
+
+/* Translate pure conversion errors without claiming any physical fault cause. */
+static drv8874_result_t drv8874_map_ipropi_status(drv8874_ipropi_status_t status)
+{
+    switch (status) {
+        case DRV8874_IPROPI_OK:
+            return DRV8874_RESULT_OK;
+        case DRV8874_IPROPI_INVALID_ARGUMENT:
+            return DRV8874_RESULT_INVALID_ARGUMENT;
+        case DRV8874_IPROPI_INVALID_PATH:
+            return DRV8874_RESULT_SAMPLE_INVALID;
+        case DRV8874_IPROPI_STALE:
+            return DRV8874_RESULT_SAMPLE_STALE;
+        case DRV8874_IPROPI_SATURATED:
+            return DRV8874_RESULT_SAMPLE_SATURATED;
+        case DRV8874_IPROPI_RANGE:
+            return DRV8874_RESULT_SAMPLE_RANGE;
+        default:
+            return DRV8874_RESULT_SAMPLE_INVALID;
+    }
+}
+
+/* Check that the actual reported path is compatible with the configured bridge. */
+static bool drv8874_ipropi_path_matches(
+    const drv8874_t *driver,
+    drv8874_ipropi_path_t path
+)
+{
+    if (driver->config.control_mode == DRV8874_CONTROL_INDEPENDENT) {
+        return driver->runtime_state == DRV8874_STATE_INDEPENDENT &&
+            path == DRV8874_IPROPI_PATH_INDEPENDENT_SUM;
+    }
+    if (driver->runtime_state == DRV8874_STATE_IDLE_BRAKE) {
+        return path == DRV8874_IPROPI_PATH_BRAKE;
+    }
+    return driver->runtime_state == DRV8874_STATE_DRIVING &&
+        (path == DRV8874_IPROPI_PATH_DRIVE || path == DRV8874_IPROPI_PATH_BRAKE);
+}
+
+/* =========================================================================
+ * API 21: drv8874_read_ipropi
+ * ========================================================================= */
+
+drv8874_result_t drv8874_read_ipropi(
+    drv8874_t *driver,
+    const drv8874_ipropi_calibration_t *cal,
+    uint32_t now_us,
+    drv8874_ipropi_sample_t *sample
+)
+{
+    drv8874_result_t result = drv8874_validate_instance(driver);
+    drv8874_ipropi_raw_t raw = {0};
+
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
+    if (cal == NULL || sample == NULL) {
+        return drv8874_record_runtime_error(driver, DRV8874_RESULT_NULL_ARGUMENT);
+    }
+    if ((driver->config.port.capabilities & DRV8874_CAP_IPROPI_RAW) == 0U) {
+        return drv8874_record_runtime_error(driver, DRV8874_RESULT_UNSUPPORTED);
+    }
+    if (driver->fault_active || driver->fault_latched || driver->output_uncertain) {
+        return drv8874_record_runtime_error(driver, DRV8874_RESULT_FAULT_ACTIVE);
+    }
+    if (driver->runtime_state != DRV8874_STATE_DRIVING &&
+        driver->runtime_state != DRV8874_STATE_IDLE_BRAKE &&
+        driver->runtime_state != DRV8874_STATE_INDEPENDENT) {
+        return drv8874_record_runtime_error(driver, DRV8874_RESULT_SAMPLE_INVALID);
+    }
+    result = drv8874_map_port_result(
+        driver->config.port.read_ipropi_raw(driver->config.port.context, &raw)
+    );
+    if (result != DRV8874_RESULT_OK) {
+        return drv8874_record_runtime_error(driver, result);
+    }
+    if (!drv8874_ipropi_path_matches(driver, raw.path)) {
+        return drv8874_record_runtime_error(driver, DRV8874_RESULT_SAMPLE_INVALID);
+    }
+    result = drv8874_map_ipropi_status(drv8874_ipropi_convert(cal, &raw, now_us, sample));
+    if (result != DRV8874_RESULT_OK) {
+        return drv8874_record_runtime_error(driver, result);
+    }
     return DRV8874_RESULT_OK;
 }

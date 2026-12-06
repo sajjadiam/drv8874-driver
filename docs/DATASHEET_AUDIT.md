@@ -79,3 +79,7 @@ A01–A03 changes are documented in [LIFECYCLE_HARDENING.md](LIFECYCLE_HARDENING
 ## A08 increment
 
 [Modulation and quantization](PWM_MODULATION.md) adds drive/brake, logical duty mapping, an opt-in coherent STM32G0 paired update and host-tested pure compare calculation. Host CI for this increment and target waveform verification remain pending. A09–A11 remain open.
+
+## A09 increment
+
+[IPROPI measurement](IPROPI_MEASUREMENT.md) adds a pure fixed-point converter, calibrated direct ADC transfer, optional coherent raw record provider, freshness/path/clipping checks and seven regression scenarios. Host verification is pending. Actual ADC/PWM synchronization, current mirror calibration, clamp margins and analog validation remain board work. A10/A11 remain open.

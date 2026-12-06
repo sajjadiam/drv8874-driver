@@ -4,7 +4,7 @@
 
 Portable embedded C driver for the Texas Instruments DRV8874 single H-bridge motor driver.
 
-**Status: imported development baseline (core API 6.0). Not a validated release.**
+**Status: imported development baseline (core API 7.0). Not a validated release.**
 
 The project targets all three DRV8874 hardware control modes with an MCU-independent, non-blocking core and separate platform adapters.
 
@@ -71,7 +71,7 @@ A proposed standalone GCC command, from the repository root:
 
 ```sh
 gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -Isrc \
-    src/drv8874.c tests/unit/test_drv8874_core.c -o test_drv8874_core
+    src/drv8874.c src/drv8874_ipropi.c tests/unit/test_drv8874_core.c -o test_drv8874_core
 ./test_drv8874_core --list
 for scenario in $(./test_drv8874_core --list); do
     ./test_drv8874_core "$scenario" || exit 1
@@ -124,3 +124,7 @@ Declare the physical strap in `config.imode` (`DRV8874_IMODE_GND`, `_20K`, `_62K
 ## API 6.0 PWM modulation
 
 PWM mode defaults to drive/coast. Select `config.pwm_mode = DRV8874_PWM_DRIVE_BRAKE` only on a port advertising `DRV8874_CAP_PWM_PAIR`. PH/EN inherently uses brake decay. Logical duty is not the physical duty of the complemented input. Zero requires explicit brake/coast. STM32G0 has an opt-in coherent common-timer pair path and rejects sub-tick intermediate pulses before writes. See [PWM modulation](docs/PWM_MODULATION.md) for timer ownership and validation limits. Rebuild consumers; configuration and port contract have changed.
+
+## API 7.0 current measurement
+
+The optional `DRV8874_CAP_IPROPI_RAW` provider publishes timestamped, coherent ADC records. `drv8874_read_ipropi()` validates the path, age, settling and saturation, then converts to milliamps using board calibration. Compile `src/drv8874_ipropi.c` with the core. Legacy `drv8874_read_current_ma()` remains available with provider-defined quality. See [IPROPI measurement](docs/IPROPI_MEASUREMENT.md). The STM32 adapter forwards an acquisition callback; it does not configure ADC/DMA or establish physical sampling validity. Rebuild consumers for the new port/adapter layout.

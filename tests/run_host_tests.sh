@@ -10,13 +10,13 @@ trap 'rm -rf "$tmp"' EXIT
 
 flags=(-std=c11 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror -Isrc)
 
-for header in drv8874_config.h drv8874_port.h drv8874.h; do
+for header in drv8874_config.h drv8874_ipropi.h drv8874_port.h drv8874.h; do
     printf '#include "%s"\nint main(void) { return 0; }\n' "$header" |
         "$cc" "${flags[@]}" -x c -fsyntax-only -
 done
 
 "$cc" "${flags[@]}" -g -O1 -fsanitize=undefined -fno-sanitize-recover=all \
-    src/drv8874.c tests/unit/test_drv8874_core.c -o "$tmp/test_drv8874"
+    src/drv8874.c src/drv8874_ipropi.c tests/unit/test_drv8874_core.c -o "$tmp/test_drv8874"
 
 "$tmp/test_drv8874" --list > "$tmp/scenarios"
 if [[ ! -s "$tmp/scenarios" ]]; then

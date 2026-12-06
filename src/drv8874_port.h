@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "drv8874_config.h"
+#include "drv8874_ipropi.h"
 
 /** @brief Normalized PWM duty type in the range 0..DRV8874_DUTY_MAX. */
 typedef uint16_t drv8874_duty_t;
@@ -30,6 +31,8 @@ typedef uint32_t drv8874_capabilities_t;
 #define DRV8874_CAP_FAULT_GUARD   (1UL << 5)
 /** @brief Both PWM inputs can be updated coherently for drive/brake transitions. */
 #define DRV8874_CAP_PWM_PAIR      (1UL << 6)
+/** @brief Port can publish a coherent, path-qualified raw IPROPI ADC sample. */
+#define DRV8874_CAP_IPROPI_RAW    (1UL << 7)
 
 /** @brief Result contract implemented by platform-port callbacks. */
 typedef enum {
@@ -37,7 +40,8 @@ typedef enum {
     DRV8874_PORT_UNSUPPORTED, /**< Requested hardware operation is unavailable. */
     DRV8874_PORT_ERROR, /**< Platform hardware/I/O operation failed. */
     DRV8874_PORT_INHIBITED, /**< Guard refused an operation; no authorization was granted. */
-    DRV8874_PORT_REJECTED /**< Rejected before writes; previous output remains unchanged. */
+    DRV8874_PORT_REJECTED, /**< Rejected before writes; previous output remains unchanged. */
+    DRV8874_PORT_NO_SAMPLE /**< No coherent current acquisition is available. */
 } drv8874_port_result_t;
 
 /** @brief Logical DRV8874 input index. */
@@ -106,6 +110,21 @@ typedef drv8874_port_result_t (*drv8874_read_fault_fn)(void *context, bool *faul
 typedef drv8874_port_result_t (*drv8874_read_current_ma_fn)(void *context, uint32_t *current_ma);
 
 /**
+ * @brief Copy the latest coherent IPROPI ADC record without waiting for conversion.
+ * @param[in,out] context Opaque provider context.
+ * @param[out] raw Complete raw sample on success only.
+ * @return OK, NO_SAMPLE, UNSUPPORTED or ERROR.
+ * @note Provider owns ADC triggering, actual conduction/path and settling qualification,
+ * cache invalidation after output/sleep/fault changes, and ISR/DMA publication synchronization.
+ * Use the same monotonic timebase as the caller; never manufacture a timestamp on read.
+ * Return NO_SAMPLE if qualification is not possible. Do not start a new PWM pulse to sample.
+ */
+typedef drv8874_port_result_t (*drv8874_read_ipropi_raw_fn)(
+    void *context,
+    drv8874_ipropi_raw_t *raw
+);
+
+/**
  * @brief Assert the port-owned dominant inhibit without clearing pending edges.
  * @param[in,out] context Opaque port context.
  * @return OK only when the port's inhibit action succeeds.
@@ -151,6 +170,7 @@ typedef struct {
     drv8874_force_inhibit_fn force_inhibit; /**< Optional dominant disable operation. */
     drv8874_take_fault_fn take_fault; /**< Optional sticky assertion mailbox. */
     drv8874_rearm_fn rearm; /**< Optional atomic guard acknowledgement. */
+    drv8874_read_ipropi_raw_fn read_ipropi_raw; /**< Optional qualified ADC record provider. */
 } drv8874_port_t;
 
 #endif /* DRV8874_PORT_H */

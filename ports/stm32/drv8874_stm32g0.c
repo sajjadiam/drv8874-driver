@@ -346,6 +346,7 @@ static drv8874_result_t drv8874_stm32g0_validate_config(const drv8874_stm32g0_co
     }
 
     if ((config->current.read_current_ma == NULL) &&
+       (config->current.read_ipropi_raw == NULL) &&
        (config->current.context != NULL)) {
         return DRV8874_RESULT_INVALID_ARGUMENT;
     }
@@ -700,6 +701,23 @@ static drv8874_port_result_t drv8874_stm32g0_read_current_ma(void *context, uint
     );
 }
 
+/* Forward a coherent ADC record from the board-owned acquisition provider. */
+static drv8874_port_result_t drv8874_stm32g0_read_ipropi_raw(
+    void *context,
+    drv8874_ipropi_raw_t *raw
+)
+{
+    drv8874_stm32g0_adapter_t *adapter = drv8874_stm32g0_from_context(context);
+
+    if (adapter == NULL || raw == NULL) {
+        return DRV8874_PORT_ERROR;
+    }
+    if (adapter->config->current.read_ipropi_raw == NULL) {
+        return DRV8874_PORT_UNSUPPORTED;
+    }
+    return adapter->config->current.read_ipropi_raw(adapter->config->current.context, raw);
+}
+
 /* =========================================================================
  * API 01: drv8874_stm32g0_port_init
  * ========================================================================= */
@@ -752,6 +770,11 @@ drv8874_result_t drv8874_stm32g0_port_init(
     if (config->current.read_current_ma != NULL) {
         constructed_port.capabilities |= DRV8874_CAP_CURRENT_READ;
         constructed_port.read_current_ma = drv8874_stm32g0_read_current_ma;
+    }
+
+    if (config->current.read_ipropi_raw != NULL) {
+        constructed_port.capabilities |= DRV8874_CAP_IPROPI_RAW;
+        constructed_port.read_ipropi_raw = drv8874_stm32g0_read_ipropi_raw;
     }
 
     if (config->coherent_pwm_pair) {

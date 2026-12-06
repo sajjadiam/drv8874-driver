@@ -104,8 +104,9 @@ typedef drv8874_port_result_t (*drv8874_stm32g0_read_current_fn)(
 /** @brief Optional calibrated-current source descriptor. */
 typedef struct {
     void *context; /**< Borrowed context passed to read_current_ma. */
-    /** @brief Optional callback; NULL requires a NULL context. */
+    /** @brief Optional legacy callback; context must be NULL if both providers are absent. */
     drv8874_stm32g0_read_current_fn read_current_ma;
+    drv8874_read_ipropi_raw_fn read_ipropi_raw; /**< Optional coherent ADC record callback. */
 } drv8874_stm32g0_current_source_t;
 
 /**

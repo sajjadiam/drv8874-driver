@@ -28,6 +28,9 @@ typedef struct {
     unsigned fault_reads;
     drv8874_input_command_t inputs[DRV8874_INPUT_COUNT];
     uint32_t current_ma;
+    drv8874_ipropi_raw_t raw;
+    drv8874_port_result_t raw_result;
+    unsigned raw_reads;
 } fake_port_t;
 
 /* Capture both input commands or inject a port failure. */
@@ -92,6 +95,15 @@ static drv8874_port_result_t fake_current(void *context, uint32_t *current_ma)
     }
     *current_ma = port->current_ma;
     return DRV8874_PORT_OK;
+}
+
+/* Copy a coherent ADC record or inject a provider error. */
+static drv8874_port_result_t fake_raw(void *context, drv8874_ipropi_raw_t *raw)
+{
+    fake_port_t *port = context;
+    port->raw_reads++;
+    *raw = port->raw;
+    return port->raw_result;
 }
 
 /* Model immediate independent gate assertion, with a possible hardware failure. */
@@ -1396,6 +1408,207 @@ static void test_pwm_quantization(void)
     assert(!drv8874_stm32g0_pwm_compare(100U, 1U, NULL));
 }
 
+/* Use a nominal direct ADC chain with an explicit conservative linear ceiling. */
+static drv8874_ipropi_calibration_t ipropi_cal(void)
+{
+    const drv8874_ipropi_calibration_t cal = {
+        .adc_levels = 4096U,
+        .resistor_mohm = 1000000U,
+        .ratio_na_per_a = DRV8874_IPROPI_NOMINAL_NA_PER_A,
+        .offset_uv = 0,
+        .linear_limit_uv = 3000000U,
+        .max_age_us = 100U
+    };
+    return cal;
+}
+
+/* Produce a settled sample in a qualifying conduction interval. */
+static drv8874_ipropi_raw_t ipropi_raw(void)
+{
+    const drv8874_ipropi_raw_t raw = {
+        .code = 2048U,
+        .adc_ref_uv = 3300000U,
+        .acquired_us = 1000U,
+        .path = DRV8874_IPROPI_PATH_DRIVE,
+        .settled = true,
+        .clipped = false
+    };
+    return raw;
+}
+
+/* Verify units, rounding, gain and both signs of voltage offset. */
+static void test_ipropi_calibration(void)
+{
+    drv8874_ipropi_calibration_t cal = ipropi_cal();
+    const drv8874_ipropi_raw_t raw = ipropi_raw();
+    drv8874_ipropi_sample_t sample = {0};
+
+    assert(drv8874_ipropi_convert(&cal, &raw, 1010U, &sample) == DRV8874_IPROPI_OK);
+    assert(sample.voltage_uv == 1650000U && sample.current_ma == 3667U);
+    assert(sample.acquired_us == 1000U && sample.age_us == 10U);
+    assert(sample.path == DRV8874_IPROPI_PATH_DRIVE && !sample.below_offset);
+    cal.offset_uv = 150000;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1010U, &sample) == DRV8874_IPROPI_OK);
+    assert(sample.current_ma == 3333U);
+    cal.ratio_na_per_a = 500000U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1010U, &sample) == DRV8874_IPROPI_OK);
+    assert(sample.current_ma == 3000U);
+    cal.offset_uv = -100000;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1010U, &sample) == DRV8874_IPROPI_OK);
+    assert(sample.current_ma == 3500U);
+    cal.offset_uv = 1700000;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1010U, &sample) == DRV8874_IPROPI_OK);
+    assert(sample.current_ma == 0U && sample.below_offset);
+}
+
+/* Check modular time boundaries and reject future or over-age acquisitions. */
+static void test_ipropi_age(void)
+{
+    const drv8874_ipropi_calibration_t cal = ipropi_cal();
+    drv8874_ipropi_raw_t raw = ipropi_raw();
+    drv8874_ipropi_sample_t sample = {0};
+
+    raw.acquired_us = UINT32_MAX - 49U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 50U, &sample) == DRV8874_IPROPI_OK);
+    assert(sample.age_us == 100U);
+    sample.current_ma = 123U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 51U, &sample) == DRV8874_IPROPI_STALE);
+    assert(sample.current_ma == 123U);
+    raw.acquired_us = 200U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 199U, &sample) == DRV8874_IPROPI_STALE);
+    assert(sample.current_ma == 123U);
+}
+
+/* Reject missing path, unsettled sample, clamp threshold and clipped ADC. */
+static void test_ipropi_quality(void)
+{
+    drv8874_ipropi_calibration_t cal = ipropi_cal();
+    drv8874_ipropi_raw_t raw = ipropi_raw();
+    drv8874_ipropi_sample_t sample = {.current_ma = 987U};
+
+    raw.path = DRV8874_IPROPI_PATH_INVALID;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_INVALID_PATH);
+    raw.path = DRV8874_IPROPI_PATH_BRAKE;
+    raw.settled = false;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_INVALID_PATH);
+    raw.settled = true;
+    raw.clipped = true;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_SATURATED);
+    raw.clipped = false;
+    cal.linear_limit_uv = 1650000U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_SATURATED);
+    cal.linear_limit_uv = 6000000U;
+    raw.code = 4095U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_SATURATED);
+    assert(sample.current_ma == 987U);
+    raw.code = 0U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_OK);
+    assert(sample.current_ma == 0U && !sample.below_offset);
+}
+
+/* Exercise bad calibration, invalid code/reference, and result overflow. */
+static void test_ipropi_range(void)
+{
+    drv8874_ipropi_calibration_t cal = ipropi_cal();
+    drv8874_ipropi_raw_t raw = ipropi_raw();
+    drv8874_ipropi_sample_t sample = {.current_ma = 77U};
+
+    assert(drv8874_ipropi_convert(NULL, &raw, 1000U, &sample) == DRV8874_IPROPI_INVALID_ARGUMENT);
+    cal.adc_levels = 4095U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_INVALID_ARGUMENT);
+    cal = ipropi_cal();
+    cal.ratio_na_per_a = 0U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_INVALID_ARGUMENT);
+    cal = ipropi_cal();
+    raw.code = 4096U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_INVALID_ARGUMENT);
+    raw = ipropi_raw();
+    raw.adc_ref_uv = 0U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_INVALID_ARGUMENT);
+    raw = ipropi_raw();
+    cal.resistor_mohm = 1U;
+    cal.ratio_na_per_a = 1U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_RANGE);
+    assert(sample.current_ma == 77U);
+}
+
+/* Sweep a full 12-bit code space against an independent rational reference.
+ * At nominal gain, two-stage voltage/current rounding differs by at most 1 mA. */
+static void test_ipropi_sweep(void)
+{
+    drv8874_ipropi_calibration_t cal = ipropi_cal();
+    drv8874_ipropi_raw_t raw = ipropi_raw();
+    drv8874_ipropi_sample_t sample = {0};
+    uint32_t previous = 0U;
+    cal.linear_limit_uv = 3300000U;
+
+    for (uint32_t code = 0U; code < 4095U; ++code) {
+        raw.code = code;
+        const uint64_t denominator = UINT64_C(4096) * 450U;
+        const uint32_t expected = (uint32_t)(((uint64_t)code * 3300000U +
+            denominator / 2U) / denominator);
+        assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_OK);
+        assert(sample.current_ma >= previous);
+        assert(sample.current_ma <= expected + 1U && expected <= sample.current_ma + 1U);
+        previous = sample.current_ma;
+    }
+    raw.code = 4095U;
+    assert(drv8874_ipropi_convert(&cal, &raw, 1000U, &sample) == DRV8874_IPROPI_SATURATED);
+}
+
+/* Check capability binding and provider errors without altering output commands. */
+static void test_ipropi_provider(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = ph_en_config(&port);
+    const drv8874_ipropi_calibration_t cal = ipropi_cal();
+    drv8874_ipropi_sample_t sample = {.current_ma = 55U};
+    cfg.port.capabilities |= DRV8874_CAP_IPROPI_RAW;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_INVALID_ARGUMENT);
+    cfg.port.read_ipropi_raw = fake_raw;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    assert(drv8874_read_ipropi(&driver, &cal, 1000U, &sample) == DRV8874_RESULT_SAMPLE_INVALID);
+    assert(port.raw_reads == 0U);
+    wake_ready(&driver);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 2500U) == DRV8874_RESULT_OK);
+    port.raw = ipropi_raw();
+    port.raw.acquired_us = 2010U;
+    const unsigned calls = port.input_calls;
+    port.raw_result = DRV8874_PORT_NO_SAMPLE;
+    assert(drv8874_read_ipropi(&driver, &cal, 2020U, &sample) == DRV8874_RESULT_SAMPLE_INVALID);
+    port.raw_result = DRV8874_PORT_ERROR;
+    assert(drv8874_read_ipropi(&driver, &cal, 2020U, &sample) == DRV8874_RESULT_IO_ERROR);
+    assert(sample.current_ma == 55U);
+    port.raw_result = DRV8874_PORT_OK;
+    assert(drv8874_read_ipropi(&driver, &cal, 2020U, &sample) == DRV8874_RESULT_OK);
+    assert(sample.current_ma == 3667U && port.input_calls == calls);
+}
+
+/* State and actual reported conduction path must be compatible. */
+static void test_ipropi_path_gate(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = ph_en_config(&port);
+    const drv8874_ipropi_calibration_t cal = ipropi_cal();
+    drv8874_ipropi_sample_t sample = {0};
+    cfg.port.capabilities |= DRV8874_CAP_IPROPI_RAW;
+    cfg.port.read_ipropi_raw = fake_raw;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    wake_ready(&driver);
+    port.raw = ipropi_raw();
+    port.raw.acquired_us = 2000U;
+    assert(drv8874_read_ipropi(&driver, &cal, 2010U, &sample) == DRV8874_RESULT_SAMPLE_INVALID);
+    port.raw.path = DRV8874_IPROPI_PATH_BRAKE;
+    assert(drv8874_read_ipropi(&driver, &cal, 2010U, &sample) == DRV8874_RESULT_OK);
+    port.raw.path = DRV8874_IPROPI_PATH_INDEPENDENT_SUM;
+    assert(drv8874_read_ipropi(&driver, &cal, 2010U, &sample) == DRV8874_RESULT_SAMPLE_INVALID);
+    port.fault_active = true;
+    assert(drv8874_poll_fault(&driver, 2020U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(drv8874_read_ipropi(&driver, &cal, 2020U, &sample) == DRV8874_RESULT_FAULT_ACTIVE);
+}
+
 typedef void (*test_fn_t)(void);
 typedef struct {
     const char *name;
@@ -1450,7 +1663,14 @@ static const test_entry_t tests[] = {
     {"pwm_pair_capability", test_pwm_pair_capability},
     {"pwm_brake_cbc", test_pwm_brake_cbc},
     {"pwm_clean_rejection", test_pwm_clean_rejection},
-    {"pwm_quantization", test_pwm_quantization}
+    {"pwm_quantization", test_pwm_quantization},
+    {"ipropi_calibration", test_ipropi_calibration},
+    {"ipropi_age", test_ipropi_age},
+    {"ipropi_quality", test_ipropi_quality},
+    {"ipropi_range", test_ipropi_range},
+    {"ipropi_sweep", test_ipropi_sweep},
+    {"ipropi_provider", test_ipropi_provider},
+    {"ipropi_path_gate", test_ipropi_path_gate}
 };
 
 int main(int argc, char **argv)
