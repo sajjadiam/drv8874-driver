@@ -29,6 +29,8 @@ static drv8874_result_t drv8874_map_port_result(drv8874_port_result_t result)
             return DRV8874_RESULT_OK;
         case DRV8874_PORT_UNSUPPORTED:
             return DRV8874_RESULT_UNSUPPORTED;
+        case DRV8874_PORT_INHIBITED:
+            return DRV8874_RESULT_FAULT_ACTIVE;
         case DRV8874_PORT_ERROR:
         default:
             return DRV8874_RESULT_IO_ERROR;
@@ -57,7 +59,7 @@ static drv8874_result_t drv8874_validate_config(const drv8874_config_t *config)
         DRV8874_CAP_PWM_IN2 |
         DRV8874_CAP_SLEEP_CONTROL |
         DRV8874_CAP_FAULT_READ |
-        DRV8874_CAP_CURRENT_READ;
+        DRV8874_CAP_CURRENT_READ | DRV8874_CAP_FAULT_GUARD;
     drv8874_capabilities_t capabilities;
 
     if (config == NULL) {
@@ -89,6 +91,19 @@ static drv8874_result_t drv8874_validate_config(const drv8874_config_t *config)
         (config->port.read_fault != NULL)) ||
        (((capabilities & DRV8874_CAP_CURRENT_READ) != 0U) !=
         (config->port.read_current_ma != NULL))) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+
+    if ((capabilities & DRV8874_CAP_FAULT_GUARD) != 0U) {
+        if ((config->port.force_inhibit == NULL) || (config->port.take_fault == NULL) ||
+            (config->port.rearm == NULL) ||
+            ((capabilities & (DRV8874_CAP_SLEEP_CONTROL | DRV8874_CAP_FAULT_READ)) !=
+             (DRV8874_CAP_SLEEP_CONTROL | DRV8874_CAP_FAULT_READ)) ||
+            (config->fault_policy != DRV8874_FAULT_LATCH_MANUAL)) {
+            return DRV8874_RESULT_INVALID_ARGUMENT;
+        }
+    } else if ((config->port.force_inhibit != NULL) || (config->port.take_fault != NULL) ||
+               (config->port.rearm != NULL)) {
         return DRV8874_RESULT_INVALID_ARGUMENT;
     }
 
@@ -290,6 +305,47 @@ static void drv8874_commit_safe_effect(
     driver->commanded_duty = 0U;
 }
 
+/* Request the port's dominant gate, then attempt the configured safe output transaction. */
+static drv8874_result_t drv8874_force_safe(drv8874_t *driver)
+{
+    drv8874_safe_action_effect_t effect;
+    drv8874_result_t gate = DRV8874_RESULT_OK;
+    drv8874_result_t result;
+
+    if ((driver->config.port.capabilities & DRV8874_CAP_FAULT_GUARD) != 0U) {
+        gate = drv8874_map_port_result(
+            driver->config.port.force_inhibit(driver->config.port.context)
+        );
+        if (gate != DRV8874_RESULT_OK) {
+            (void)drv8874_record_runtime_error(driver, gate);
+        }
+    }
+    result = drv8874_apply_safe_action(&driver->config, driver->config.fault_action, &effect);
+    driver->output_uncertain = (gate != DRV8874_RESULT_OK) || (result != DRV8874_RESULT_OK);
+    if (driver->output_uncertain) {
+        driver->pending_events |= DRV8874_EVENT_INHIBIT_ERROR;
+    }
+    if (result != DRV8874_RESULT_OK) {
+        (void)drv8874_record_runtime_error(driver, result);
+    } else if (gate == DRV8874_RESULT_OK) {
+        drv8874_commit_safe_effect(driver, &effect);
+    }
+    return gate != DRV8874_RESULT_OK ? gate : result;
+}
+
+/* Cancel authorization even when a partial hardware write cannot be undone. */
+static drv8874_result_t drv8874_enter_output_fault(drv8874_t *driver, drv8874_result_t cause)
+{
+    (void)drv8874_record_runtime_error(driver, cause);
+    driver->fault_latched = true;
+    driver->deadline_valid = false;
+    driver->next_deadline_us = 0U;
+    drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
+    (void)drv8874_force_safe(driver);
+    driver->diagnostics.last_error = cause;
+    return cause;
+}
+
 /* Commit input commands only after the hardware port accepts both. */
 static drv8874_result_t drv8874_apply_input_commands(
     drv8874_t *driver,
@@ -305,7 +361,7 @@ static drv8874_result_t drv8874_apply_input_commands(
     );
 
     if (result != DRV8874_RESULT_OK) {
-        return drv8874_record_runtime_error(driver, result);
+        return drv8874_enter_output_fault(driver, result);
     }
 
     driver->input_commands[DRV8874_INPUT_1] = inputs[DRV8874_INPUT_1];
@@ -350,7 +406,6 @@ static drv8874_result_t drv8874_handle_fault_sample(
 )
 {
     const bool asserted_edge = fault_active && !driver->fault_active;
-    drv8874_safe_action_effect_t effect;
     drv8874_result_t result;
 
     /* Preserve historical fault evidence before attempting any safe output. */
@@ -380,11 +435,7 @@ static drv8874_result_t drv8874_handle_fault_sample(
     if (asserted_edge ||
        ((driver->runtime_state != DRV8874_STATE_FAULT) &&
         (driver->runtime_state != DRV8874_STATE_RECOVERING))) {
-        result = drv8874_apply_safe_action(
-            &driver->config,
-            driver->config.fault_action,
-            &effect
-        );
+        result = drv8874_force_safe(driver);
 
         /* Enter FAULT even if the port action failed; do not claim accepted inputs. */
         driver->deadline_valid = false;
@@ -392,12 +443,43 @@ static drv8874_result_t drv8874_handle_fault_sample(
         drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
 
         if (result != DRV8874_RESULT_OK) {
-            return drv8874_record_runtime_error(driver, result);
+            return result;
         }
-        drv8874_commit_safe_effect(driver, &effect);
     }
 
     return DRV8874_RESULT_FAULT_ACTIVE;
+}
+
+/* Transfer a sticky edge into owner-context state; physical pin may already be high. */
+static drv8874_result_t drv8874_consume_fault(drv8874_t *driver, uint32_t now_us, bool timed)
+{
+    drv8874_result_t result;
+    bool pending = false;
+
+    if ((driver->config.port.capabilities & DRV8874_CAP_FAULT_GUARD) == 0U) {
+        return DRV8874_RESULT_OK;
+    }
+    result = drv8874_map_port_result(
+        driver->config.port.take_fault(driver->config.port.context, &pending)
+    );
+    if (result != DRV8874_RESULT_OK) {
+        return drv8874_enter_output_fault(driver, result);
+    }
+    if (!pending) {
+        return DRV8874_RESULT_OK;
+    }
+    driver->fault_latched = true;
+    driver->diagnostics.last_error = DRV8874_RESULT_FAULT_ACTIVE;
+    drv8874_increment_saturated(&driver->diagnostics.fault_assertion_count);
+    driver->diagnostics.last_fault_time_us = now_us;
+    /* Owner receipt timestamp is not the physical edge timestamp. */
+    driver->diagnostics.last_fault_time_valid = timed;
+    driver->pending_events |= DRV8874_EVENT_FAULT_ASSERTED;
+    driver->deadline_valid = false;
+    driver->next_deadline_us = 0U;
+    drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
+    result = drv8874_force_safe(driver);
+    return result == DRV8874_RESULT_OK ? DRV8874_RESULT_FAULT_ACTIVE : result;
 }
 
 /* =========================================================================
@@ -465,6 +547,7 @@ drv8874_result_t drv8874_init(drv8874_t *driver, const drv8874_config_t *config)
     driver->input_commands[DRV8874_INPUT_2] = effect.inputs[DRV8874_INPUT_2];
     driver->fault_active = initial_fault_active;
     driver->fault_latched = initial_fault_active;
+    driver->output_uncertain = false;
     driver->pending_events = DRV8874_EVENT_NONE;
     driver->next_deadline_us = 0U;
     driver->deadline_valid = false;
@@ -488,6 +571,10 @@ drv8874_result_t drv8874_wake(drv8874_t *driver, uint32_t now_us)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
 
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
+    result = drv8874_consume_fault(driver, now_us, true);
     if (result != DRV8874_RESULT_OK) {
         return result;
     }
@@ -559,6 +646,7 @@ static drv8874_result_t drv8874_service_recovery(drv8874_t *driver, uint32_t now
 
     /* Recovery restores the initial action without clearing the fault latch. */
     drv8874_commit_safe_effect(driver, &effect);
+    driver->output_uncertain = false;
     driver->deadline_valid = false;
     driver->next_deadline_us = 0U;
     drv8874_increment_saturated(&driver->diagnostics.recovery_success_count);
@@ -573,20 +661,7 @@ static drv8874_result_t drv8874_service_recovery(drv8874_t *driver, uint32_t now
 /* Inhibit further commands and attempt sleep after an uncertain wake operation. */
 static drv8874_result_t drv8874_abort_wake(drv8874_t *driver, drv8874_result_t cause)
 {
-    drv8874_safe_action_effect_t effect;
-    drv8874_result_t safe_result;
-
-    driver->fault_latched = true;
-    driver->deadline_valid = false;
-    driver->next_deadline_us = 0U;
-    drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
-    safe_result = drv8874_apply_safe_action(&driver->config, DRV8874_SAFE_SLEEP, &effect);
-    if (safe_result == DRV8874_RESULT_OK) {
-        drv8874_commit_safe_effect(driver, &effect);
-    } else {
-        (void)drv8874_record_runtime_error(driver, safe_result);
-    }
-    return cause;
+    return drv8874_enter_output_fault(driver, cause);
 }
 
 /* Release nSLEEP only after the low guard; anchor high timing on the next service. */
@@ -601,7 +676,6 @@ static drv8874_result_t drv8874_release_sleep(drv8874_t *driver, uint32_t now_us
         driver->config.port.set_sleep(driver->config.port.context, false)
     );
     if (result != DRV8874_RESULT_OK) {
-        (void)drv8874_record_runtime_error(driver, result);
         return drv8874_abort_wake(driver, result);
     }
     driver->next_deadline_us = now_us;
@@ -644,6 +718,10 @@ drv8874_result_t drv8874_service(drv8874_t *driver, uint32_t now_us)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
 
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
+    result = drv8874_consume_fault(driver, now_us, true);
     if (result != DRV8874_RESULT_OK) {
         return result;
     }
@@ -698,10 +776,15 @@ drv8874_result_t drv8874_sleep(drv8874_t *driver)
 
     result = drv8874_apply_safe_action(&driver->config, DRV8874_SAFE_SLEEP, &effect);
     if (result != DRV8874_RESULT_OK) {
-        return drv8874_record_runtime_error(driver, result);
+        if (result == DRV8874_RESULT_UNSUPPORTED &&
+            (driver->config.port.capabilities & DRV8874_CAP_SLEEP_CONTROL) == 0U) {
+            return drv8874_record_runtime_error(driver, result);
+        }
+        return drv8874_enter_output_fault(driver, result);
     }
 
     drv8874_commit_safe_effect(driver, &effect);
+    driver->output_uncertain = false;
     driver->deadline_valid = false;
     driver->next_deadline_us = 0U;
     drv8874_transition_state(driver, DRV8874_STATE_SLEEPING, DRV8874_EVENT_NONE);
@@ -812,7 +895,7 @@ drv8874_result_t drv8874_brake(drv8874_t *driver)
 
     result = drv8874_apply_safe_action(&driver->config, DRV8874_SAFE_BRAKE, &effect);
     if (result != DRV8874_RESULT_OK) {
-        return drv8874_record_runtime_error(driver, result);
+        return drv8874_enter_output_fault(driver, result);
     }
 
     drv8874_commit_safe_effect(driver, &effect);
@@ -848,7 +931,7 @@ drv8874_result_t drv8874_coast(drv8874_t *driver)
 
     result = drv8874_apply_safe_action(&driver->config, DRV8874_SAFE_COAST, &effect);
     if (result != DRV8874_RESULT_OK) {
-        return drv8874_record_runtime_error(driver, result);
+        return drv8874_enter_output_fault(driver, result);
     }
 
     drv8874_commit_safe_effect(driver, &effect);
@@ -941,6 +1024,10 @@ drv8874_result_t drv8874_poll_fault(drv8874_t *driver, uint32_t now_us)
     if (result != DRV8874_RESULT_OK) {
         return result;
     }
+    result = drv8874_consume_fault(driver, now_us, true);
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
     if (((driver->config.port.capabilities & DRV8874_CAP_FAULT_READ) == 0U) ||
        (driver->config.port.read_fault == NULL)) {
         return drv8874_record_runtime_error(driver, DRV8874_RESULT_UNSUPPORTED);
@@ -962,6 +1049,10 @@ drv8874_result_t drv8874_request_recovery(drv8874_t *driver, uint32_t now_us)
     drv8874_result_t result = drv8874_validate_instance(driver);
     bool fault_active;
 
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
+    result = drv8874_consume_fault(driver, now_us, true);
     if (result != DRV8874_RESULT_OK) {
         return result;
     }
@@ -1048,6 +1139,7 @@ drv8874_result_t drv8874_get_snapshot(const drv8874_t *driver, drv8874_snapshot_
     snapshot->commanded_duty = driver->commanded_duty;
     snapshot->fault_active = driver->fault_active;
     snapshot->fault_latched = driver->fault_latched;
+    snapshot->output_uncertain = driver->output_uncertain;
     return DRV8874_RESULT_OK;
 }
 
@@ -1145,7 +1237,11 @@ drv8874_result_t drv8874_clear_fault_latch(drv8874_t *driver)
     if (result != DRV8874_RESULT_OK) {
         return result;
     }
-    if (driver->runtime_state != DRV8874_STATE_SLEEPING) {
+    result = drv8874_consume_fault(driver, 0U, false);
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
+    if (driver->runtime_state != DRV8874_STATE_SLEEPING || driver->output_uncertain) {
         return drv8874_record_runtime_error(driver, driver->fault_active ?
             DRV8874_RESULT_FAULT_ACTIVE : DRV8874_RESULT_INVALID_STATE);
     }
@@ -1165,6 +1261,13 @@ drv8874_result_t drv8874_clear_fault_latch(drv8874_t *driver)
         }
     } else if (driver->fault_active) {
         return drv8874_record_runtime_error(driver, DRV8874_RESULT_FAULT_ACTIVE);
+    }
+    if ((driver->config.port.capabilities & DRV8874_CAP_FAULT_GUARD) != 0U) {
+        result = drv8874_map_port_result(driver->config.port.rearm(driver->config.port.context));
+        if (result != DRV8874_RESULT_OK) {
+            driver->fault_latched = true;
+            return drv8874_record_runtime_error(driver, result);
+        }
     }
     driver->fault_latched = false;
     return DRV8874_RESULT_OK;

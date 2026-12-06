@@ -26,12 +26,15 @@ typedef uint32_t drv8874_capabilities_t;
 #define DRV8874_CAP_FAULT_READ    (1UL << 3)
 /** @brief Port can provide calibrated motor current in milliamps. */
 #define DRV8874_CAP_CURRENT_READ  (1UL << 4)
+/** @brief Port owns a sticky edge mailbox and a dominant, race-safe output inhibit. */
+#define DRV8874_CAP_FAULT_GUARD   (1UL << 5)
 
 /** @brief Result contract implemented by platform-port callbacks. */
 typedef enum {
     DRV8874_PORT_OK = 0, /**< Port operation completed successfully. */
     DRV8874_PORT_UNSUPPORTED, /**< Requested hardware operation is unavailable. */
-    DRV8874_PORT_ERROR /**< Platform hardware/I/O operation failed. */
+    DRV8874_PORT_ERROR, /**< Platform hardware/I/O operation failed. */
+    DRV8874_PORT_INHIBITED /**< Guard refused an operation; no authorization was granted. */
 } drv8874_port_result_t;
 
 /** @brief Logical DRV8874 input index. */
@@ -94,9 +97,39 @@ typedef drv8874_port_result_t (*drv8874_read_fault_fn)(void *context, bool *faul
 typedef drv8874_port_result_t (*drv8874_read_current_ma_fn)(void *context, uint32_t *current_ma);
 
 /**
+ * @brief Assert the port-owned dominant inhibit without clearing pending edges.
+ * @param[in,out] context Opaque port context.
+ * @return OK only when the port's inhibit action succeeds.
+ * @note Does not itself create an nFAULT edge. Must be idempotent.
+ */
+typedef drv8874_port_result_t (*drv8874_force_inhibit_fn)(void *context);
+
+/**
+ * @brief Atomically consume a coalesced captured nFAULT assertion.
+ * @param[in,out] context Opaque port context.
+ * @param[out] pending True if one or more assertions were captured.
+ * @return Platform result; failure must not discard an edge.
+ * @note This operation must never release the dominant inhibit.
+ */
+typedef drv8874_port_result_t (*drv8874_take_fault_fn)(void *context, bool *pending);
+
+/**
+ * @brief Explicitly rearm the port while nSLEEP is held low.
+ * @param[in,out] context Opaque port context.
+ * @return OK on success; INHIBITED if an unconsumed edge or active nFAULT exists.
+ * @warning Atomically check pending edge and live fault; leave nSLEEP low.
+ * A concurrent/new assertion must win over rearm and inhibit subsequent output writes.
+ */
+typedef drv8874_port_result_t (*drv8874_rearm_fn)(void *context);
+
+/**
  * @brief Hardware abstraction supplied to the portable driver core.
  * @note The borrowed context must remain valid for the instance lifetime.
  * Optional callback presence must match its capability bit.
+ * FAULT_GUARD requires all three guard callbacks, sleep control and fault read.
+ * Port ISR/hardware must independently capture edges and inhibit; all output writes and
+ * sleep release must be serialized against that inhibit. Safe low writes and sleep assertion
+ * remain legal while inhibited. The core is not called from ISR.
  */
 typedef struct {
     void *context; /**< Opaque context forwarded to all callbacks. */
@@ -106,6 +139,9 @@ typedef struct {
     /** @brief Optional nFAULT read callback when capability is present. */
     drv8874_read_fault_fn read_fault;
     drv8874_read_current_ma_fn read_current_ma; /**< Optional calibrated-current callback. */
+    drv8874_force_inhibit_fn force_inhibit; /**< Optional dominant disable operation. */
+    drv8874_take_fault_fn take_fault; /**< Optional sticky assertion mailbox. */
+    drv8874_rearm_fn rearm; /**< Optional atomic guard acknowledgement. */
 } drv8874_port_t;
 
 #endif /* DRV8874_PORT_H */

@@ -9,7 +9,9 @@
  *
  * Instances and port contexts are caller-owned. All API calls and callbacks
  * run in serialized application context; no internal ISR synchronization is
- * provided. Callbacks must be bounded and must not re-enter the core.
+ * provided. Callbacks must be bounded and must not re-enter the core. A guarded port
+ * may independently capture nFAULT and inhibit its own hardware from ISR; it must
+ * synchronize its own shared state and output transactions.
  *
  * The baseline intentionally excludes automatic fault recovery. A cleared
  * nFAULT level does not authorize motion until explicit system recovery and
@@ -47,6 +49,8 @@ typedef uint32_t drv8874_events_t;
 #define DRV8874_EVENT_RECOVERY_SUCCEEDED (1UL << 5)
 /** @brief A hardware-port operation returned an I/O error. */
 #define DRV8874_EVENT_IO_ERROR           (1UL << 6)
+/** @brief An attempted fail-closed output action also failed; physical state uncertain. */
+#define DRV8874_EVENT_INHIBIT_ERROR      (1UL << 7)
 
 /** @brief Result codes returned by portable driver operations. */
 typedef enum {
@@ -172,6 +176,7 @@ typedef struct {
     drv8874_duty_t commanded_duty; /**< Last accepted normalized directional duty. */
     bool fault_active; /**< Latest sampled physical fault is active. */
     bool fault_latched; /**< Historical fault still blocks motion/restart. */
+    bool output_uncertain; /**< A failed output/inhibit transaction has not been resolved. */
 } drv8874_snapshot_t;
 
 /** @brief Next service deadline in the wrapping uint32_t microsecond timebase. */
@@ -199,6 +204,7 @@ typedef struct {
     drv8874_input_command_t input_commands[DRV8874_INPUT_COUNT];
     bool fault_active; /**< Latest sampled physical fault condition. */
     bool fault_latched; /**< Historical latch blocking wake/drive until explicit clear. */
+    bool output_uncertain; /**< Safe output transaction has not completed successfully. */
     drv8874_events_t pending_events; /**< Event bitmask waiting for caller consumption. */
     uint32_t next_deadline_us; /**< Wake/recovery deadline in common monotonic time domain. */
     bool deadline_valid; /**< true when next_deadline_us is active. */
@@ -234,6 +240,7 @@ drv8874_result_t drv8874_wake(drv8874_t *driver, uint32_t now_us);
  * @return OK, IN_PROGRESS, FAULT_ACTIVE, or a validation/port error.
  * @note Supply a fresh monotonic timestamp on every invocation, sampled after the previous
  * callback has returned. Use sufficient clock accuracy/resolution or board timing margin.
+ * Guarded ports consume captured assertions in service before lifecycle work.
  * Manual fault monitoring samples nFAULT at wake completion and recovery; this is not continuous
  * monitoring. The caller must still deliver runtime fault samples.
  * @note The caller must service deadlines within the wrap-safe half-range.
@@ -371,7 +378,8 @@ drv8874_result_t drv8874_get_diagnostics(
  * @brief Clear the historical latch only in SLEEPING with fault inactive.
  * @param[in,out] driver Initialized driver instance.
  * @return OK or a validation, state or fault error.
- * @note Resamples nFAULT when a fault-read capability is available. A read failure preserves
+ * @note Guarded ports consume pending assertions and rearm atomically, leaving nSLEEP low.
+ * Resamples nFAULT when a fault-read capability is available. A read failure preserves
  * inhibition. A fresh asserted sample without a supplied timestamp has no valid fault timestamp.
  * @warning A healthy sample during sleep does not establish health after wake or authorize motion.
  */

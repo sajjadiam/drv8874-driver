@@ -14,6 +14,13 @@ typedef struct {
     bool fail_sleep;
     bool fail_fault_read;
     bool fail_current_read;
+    bool guarded;
+    bool inhibited;
+    bool pending_edge;
+    bool fail_inhibit;
+    bool fail_take;
+    bool edge_on_rearm;
+    bool partial_write;
     unsigned input_calls;
     unsigned sleep_calls;
     unsigned fault_reads;
@@ -29,7 +36,14 @@ static drv8874_port_result_t fake_apply(
 {
     fake_port_t *const port = (fake_port_t *)context;
     port->input_calls++;
+    if (port->guarded && port->inhibited &&
+        (input1->kind != DRV8874_INPUT_LOW || input2->kind != DRV8874_INPUT_LOW)) {
+        return DRV8874_PORT_INHIBITED;
+    }
     if (port->fail_inputs) {
+        if (port->partial_write) {
+            port->inputs[DRV8874_INPUT_1] = *input1;
+        }
         return DRV8874_PORT_ERROR;
     }
     port->inputs[DRV8874_INPUT_1] = *input1;
@@ -42,6 +56,9 @@ static drv8874_port_result_t fake_sleep(void *context, bool sleep_requested)
 {
     fake_port_t *const port = (fake_port_t *)context;
     port->sleep_calls++;
+    if (port->guarded && port->inhibited && !sleep_requested) {
+        return DRV8874_PORT_INHIBITED;
+    }
     if (port->fail_sleep) {
         return DRV8874_PORT_ERROR;
     }
@@ -72,6 +89,52 @@ static drv8874_port_result_t fake_current(void *context, uint32_t *current_ma)
     return DRV8874_PORT_OK;
 }
 
+/* Model immediate independent gate assertion, with a possible hardware failure. */
+static drv8874_port_result_t fake_force_inhibit(void *context)
+{
+    fake_port_t *port = context;
+    port->inhibited = true;
+    if (port->fail_inhibit) {
+        return DRV8874_PORT_ERROR;
+    }
+    port->sleeping = true;
+    return DRV8874_PORT_OK;
+}
+
+/* Atomically consume the simulated edge mailbox without clearing the gate. */
+static drv8874_port_result_t fake_take_fault(void *context, bool *pending)
+{
+    fake_port_t *port = context;
+    if (port->fail_take) {
+        return DRV8874_PORT_ERROR;
+    }
+    *pending = port->pending_edge;
+    port->pending_edge = false;
+    return DRV8874_PORT_OK;
+}
+
+/* Simulate a falling edge caught before the owner can sample the live level. */
+static void fake_capture_edge(fake_port_t *port)
+{
+    port->pending_edge = true;
+    port->inhibited = true;
+    port->sleeping = true;
+}
+
+/* A concurrent assertion wins over explicit rearm. */
+static drv8874_port_result_t fake_rearm(void *context)
+{
+    fake_port_t *port = context;
+    if (port->edge_on_rearm) {
+        fake_capture_edge(port);
+    }
+    if (port->pending_edge || port->fault_active || !port->sleeping) {
+        return DRV8874_PORT_INHIBITED;
+    }
+    port->inhibited = false;
+    return DRV8874_PORT_OK;
+}
+
 /* Construct the PH/EN fixture with the fake hardware port. */
 static drv8874_config_t ph_en_config(fake_port_t *port)
 {
@@ -88,6 +151,18 @@ static drv8874_config_t ph_en_config(fake_port_t *port)
     cfg.fault_policy = DRV8874_FAULT_LATCH_MANUAL;
     cfg.wake_delay_us = 1000U;
     cfg.recovery_delay_us = 1000U;
+    return cfg;
+}
+
+/* Enable the independently guarded mock port. */
+static drv8874_config_t guarded_config(fake_port_t *port)
+{
+    drv8874_config_t cfg = ph_en_config(port);
+    port->guarded = true;
+    cfg.port.capabilities |= DRV8874_CAP_FAULT_GUARD;
+    cfg.port.force_inhibit = fake_force_inhibit;
+    cfg.port.take_fault = fake_take_fault;
+    cfg.port.rearm = fake_rearm;
     return cfg;
 }
 
@@ -280,22 +355,19 @@ static void test_command_port_errors(void)
     assert(drv8874_coast(&driver) == DRV8874_RESULT_UNSUPPORTED);
 
     port.fail_inputs = true;
+    port.partial_write = true;
     assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 2000U)
            == DRV8874_RESULT_IO_ERROR);
     assert(drv8874_get_snapshot(&driver, &snap) == DRV8874_RESULT_OK);
-    assert(snap.state == DRV8874_STATE_IDLE_BRAKE && snap.commanded_duty == 0U);
+    assert(snap.state == DRV8874_STATE_FAULT && snap.fault_latched);
+    assert(snap.output_uncertain && port.sleeping);
     port.fail_inputs = false;
     assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 2000U)
-           == DRV8874_RESULT_OK);
-    port.fail_inputs = true;
-    assert(drv8874_brake(&driver) == DRV8874_RESULT_IO_ERROR);
+           == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(drv8874_sleep(&driver) == DRV8874_RESULT_OK);
+    assert(drv8874_clear_fault_latch(&driver) == DRV8874_RESULT_OK);
     assert(drv8874_get_snapshot(&driver, &snap) == DRV8874_RESULT_OK);
-    /* No false hardware-stop proof on callback failure. */
-    assert(snap.state == DRV8874_STATE_DRIVING && snap.commanded_duty == 2000U);
-    port.fail_inputs = false;
-    assert(drv8874_brake(&driver) == DRV8874_RESULT_OK);
-    assert(drv8874_get_snapshot(&driver, &snap) == DRV8874_RESULT_OK);
-    assert(snap.state == DRV8874_STATE_IDLE_BRAKE && snap.commanded_duty == 0U);
+    assert(!snap.output_uncertain && !snap.fault_latched);
     assert(drv8874_get_diagnostics(&driver, &diag) == DRV8874_RESULT_OK);
     assert(diag.io_error_count >= 2U);
 }
@@ -977,6 +1049,100 @@ static void test_clear_latch_fresh_sample(void)
     assert(!driver.fault_active && !driver.fault_latched && port.sleeping);
 }
 
+/* A pulse which ends before owner service remains observable and inhibits output. */
+static void test_guarded_short_pulse(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    const drv8874_config_t cfg = guarded_config(&port);
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    wake_ready(&driver);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 2000U) == DRV8874_RESULT_OK);
+    fake_capture_edge(&port);
+    assert(!port.fault_active && port.sleeping && port.inhibited);
+    assert(drv8874_service(&driver, 3000U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(driver.fault_latched && !driver.fault_active);
+    assert(driver.diagnostics.fault_assertion_count == 1U);
+    assert(!port.pending_edge && port.inhibited);
+    assert(drv8874_sleep(&driver) == DRV8874_RESULT_OK);
+    assert(drv8874_clear_fault_latch(&driver) == DRV8874_RESULT_OK);
+    assert(!port.inhibited && port.sleeping);
+}
+
+/* An edge before a new command wins at the port, even before service. */
+static void test_guarded_command_race(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    const drv8874_config_t cfg = guarded_config(&port);
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    wake_ready(&driver);
+    fake_capture_edge(&port);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 2000U) ==
+           DRV8874_RESULT_FAULT_ACTIVE);
+    assert(driver.fault_latched && port.sleeping && port.inhibited);
+    assert(drv8874_service(&driver, 3000U) == DRV8874_RESULT_FAULT_ACTIVE);
+}
+
+/* Pending fault and rearm are serialized by the port, not by the core. */
+static void test_guarded_rearm_race(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    const drv8874_config_t cfg = guarded_config(&port);
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    fake_capture_edge(&port);
+    assert(drv8874_clear_fault_latch(&driver) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(drv8874_sleep(&driver) == DRV8874_RESULT_OK);
+    port.edge_on_rearm = true;
+    assert(drv8874_clear_fault_latch(&driver) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(port.inhibited && driver.fault_latched);
+    assert(drv8874_wake(&driver, 1000U) == DRV8874_RESULT_FAULT_ACTIVE);
+}
+
+/* Report unknown output state if both the transaction and inhibit fail. */
+static void test_guarded_inhibit_failure(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    const drv8874_config_t cfg = guarded_config(&port);
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    wake_ready(&driver);
+    port.fail_inputs = true;
+    port.partial_write = true;
+    port.fail_inhibit = true;
+    port.fail_sleep = true;
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 2000U) ==
+           DRV8874_RESULT_IO_ERROR);
+    assert(driver.fault_latched && driver.output_uncertain);
+    assert((driver.pending_events & DRV8874_EVENT_INHIBIT_ERROR) != 0U);
+    assert(drv8874_wake(&driver, 3000U) == DRV8874_RESULT_INVALID_STATE);
+}
+
+/* An unreadable edge mailbox inhibits commands instead of losing fault evidence. */
+static void test_guarded_mailbox_error(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    const drv8874_config_t cfg = guarded_config(&port);
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    wake_ready(&driver);
+    port.fail_take = true;
+    assert(drv8874_service(&driver, 3000U) == DRV8874_RESULT_IO_ERROR);
+    assert(driver.fault_latched && port.inhibited && port.sleeping);
+}
+
+/* Reject partially advertised guard contracts before touching hardware. */
+static void test_guard_config(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = guarded_config(&port);
+    cfg.port.rearm = NULL;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_INVALID_ARGUMENT);
+    assert(port.input_calls == 0U && port.sleep_calls == 0U);
+}
+
 typedef void (*test_fn_t)(void);
 typedef struct {
     const char *name;
@@ -1013,7 +1179,13 @@ static const test_entry_t tests[] = {
     {"wake_delayed_anchor", test_wake_delayed_anchor},
     {"wake_fault_sample", test_wake_fault_sample},
     {"wake_fault_read_error", test_wake_fault_read_error},
-    {"clear_latch_fresh_sample", test_clear_latch_fresh_sample}
+    {"clear_latch_fresh_sample", test_clear_latch_fresh_sample},
+    {"guarded_short_pulse", test_guarded_short_pulse},
+    {"guarded_command_race", test_guarded_command_race},
+    {"guarded_rearm_race", test_guarded_rearm_race},
+    {"guarded_inhibit_failure", test_guarded_inhibit_failure},
+    {"guarded_mailbox_error", test_guarded_mailbox_error},
+    {"guard_config", test_guard_config}
 };
 
 int main(int argc, char **argv)

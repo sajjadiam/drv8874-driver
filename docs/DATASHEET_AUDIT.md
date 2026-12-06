@@ -67,3 +67,7 @@ This audit does not change driver source or claim that all findings are confirme
 ## Implementation follow-up
 
 A01–A03 changes are documented in [LIFECYCLE_HARDENING.md](LIFECYCLE_HARDENING.md). Source-level fixes and regression tests are implemented; verification is tracked by CI. A04–A11 remain open.
+
+## A04/A05 portable increment
+
+[Fault guard contract](FAULT_GUARD.md) implemented in core and fake port. A04/A05 are partially addressed: actual STM32 capture/gate and hardware verification remain open; legacy ports are best effort only. A06–A11 remain open.

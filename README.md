@@ -4,7 +4,7 @@
 
 Portable embedded C driver for the Texas Instruments DRV8874 single H-bridge motor driver.
 
-**Status: imported development baseline (core API 3.0). Not a validated release.**
+**Status: imported development baseline (core API 4.0). Not a validated release.**
 
 The project targets all three DRV8874 hardware control modes with an MCU-independent, non-blocking core and separate platform adapters.
 
@@ -112,3 +112,7 @@ This independent project is not affiliated with or endorsed by Texas Instruments
 ## API 3.0 lifecycle migration
 
 `drv8874_wake(driver, now_us)` now accepts a request without immediately releasing nSLEEP. Service the exposed deadline (at least 1000 us later), then service again with a fresh timestamp to anchor the high guard after the release callback. Continue servicing until `DRV8874_EVENT_WAKE_COMPLETED`. A wake request therefore has two guards plus owner scheduling latency. `wake_delay_us` must be at least 1000 us on ports with sleep control. With manual monitoring, the wake-completion sample must be healthy. `drv8874_clear_fault_latch()` samples nFAULT anew when available. Boards that omit nSLEEP cannot call sleep successfully. Existing public signatures are unchanged; enum count and lifecycle semantics changed, so rebuild all consumers. See [A01–A03 implementation notes](docs/LIFECYCLE_HARDENING.md).
+
+## API 4.0 fault guard
+
+Optional `DRV8874_CAP_FAULT_GUARD` ports own a sticky assertion mailbox and dominant output gate. See [fault guard contract](docs/FAULT_GUARD.md). Existing STM32G0 adapter remains polling-only; guarded hardware is not yet qualified. Command output errors latch and request safe action; snapshot `output_uncertain` and `DRV8874_EVENT_INHIBIT_ERROR` report failed safe transactions. Rebuild consumers for the new port/instance layout.
