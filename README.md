@@ -4,7 +4,7 @@
 
 Portable embedded C driver for the Texas Instruments DRV8874 single H-bridge motor driver.
 
-**Status: imported development baseline (core API 5.0). Not a validated release.**
+**Status: imported development baseline (core API 6.0). Not a validated release.**
 
 The project targets all three DRV8874 hardware control modes with an MCU-independent, non-blocking core and separate platform adapters.
 
@@ -120,3 +120,7 @@ Optional `DRV8874_CAP_FAULT_GUARD` ports own a sticky assertion mailbox and domi
 ## API 5.0 IMODE and recovery
 
 Declare the physical strap in `config.imode` (`DRV8874_IMODE_GND`, `_20K`, `_62K`, `_HIZ`); unspecified is rejected. `drv8874_get_imode_info()` reports configured behavior. CBC directional full duty is unsupported; manual nFAULT monitoring is conservative because CBC chopping and faults share the signal. Latched-off recovery now starts a timed sleep reset without requiring an initially healthy nFAULT; success retains the software latch, and a separate ACK and wake remain necessary. See [IMODE and recovery](docs/IMODE_RECOVERY.md). Hardware behavior and guarded STM32 capture remain unverified.
+
+## API 6.0 PWM modulation
+
+PWM mode defaults to drive/coast. Select `config.pwm_mode = DRV8874_PWM_DRIVE_BRAKE` only on a port advertising `DRV8874_CAP_PWM_PAIR`. PH/EN inherently uses brake decay. Logical duty is not the physical duty of the complemented input. Zero requires explicit brake/coast. STM32G0 has an opt-in coherent common-timer pair path and rejects sub-tick intermediate pulses before writes. See [PWM modulation](docs/PWM_MODULATION.md) for timer ownership and validation limits. Rebuild consumers; configuration and port contract have changed.

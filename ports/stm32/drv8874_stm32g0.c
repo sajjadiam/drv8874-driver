@@ -10,6 +10,7 @@
  * sleep/wake and low-before-high output ordering.
  */
 #include "drv8874_stm32g0.h"
+#include "drv8874_stm32g0_pwm.h"
 
 #include <stddef.h>
 
@@ -266,6 +267,24 @@ static drv8874_result_t drv8874_stm32g0_validate_signal_aliases(
     return DRV8874_RESULT_OK;
 }
 
+/* Paired CCR transfers require sole ownership of a common update event. */
+static bool drv8874_stm32g0_pair_valid(const drv8874_stm32g0_config_t *config)
+{
+    const drv8874_stm32g0_input_endpoint_t *a = &config->inputs[DRV8874_INPUT_1];
+    const drv8874_stm32g0_input_endpoint_t *b = &config->inputs[DRV8874_INPUT_2];
+
+    if (a->kind != DRV8874_STM32G0_ENDPOINT_PWM ||
+        b->kind != DRV8874_STM32G0_ENDPOINT_PWM ||
+        a->resource.pwm.timer != b->resource.pwm.timer ||
+        a->resource.pwm.runtime_policy != DRV8874_STM32G0_PWM_RUNTIME_GATED_EXCLUSIVE ||
+        b->resource.pwm.runtime_policy != DRV8874_STM32G0_PWM_RUNTIME_GATED_EXCLUSIVE ||
+        drv8874_stm32g0_gpio_absent(&config->sleep)) {
+        return false;
+    }
+    return (a->resource.pwm.timer->CR1 & TIM_CR1_UDIS) == 0U &&
+           a->resource.pwm.timer->DIER == 0U;
+}
+
 /* Reject conflicting resources and inconsistent optional callbacks before binding. */
 static drv8874_result_t drv8874_stm32g0_validate_config(const drv8874_stm32g0_config_t *config)
 {
@@ -322,6 +341,10 @@ static drv8874_result_t drv8874_stm32g0_validate_config(const drv8874_stm32g0_co
         return DRV8874_RESULT_INVALID_ARGUMENT;
     }
 
+    if (config->coherent_pwm_pair && !drv8874_stm32g0_pair_valid(config)) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+
     if ((config->current.read_current_ma == NULL) &&
        (config->current.context != NULL)) {
         return DRV8874_RESULT_INVALID_ARGUMENT;
@@ -343,13 +366,6 @@ static drv8874_stm32g0_adapter_t *drv8874_stm32g0_from_context(void *context)
     return adapter;
 }
 
-/* Convert normalized duty to timer ticks with truncation toward zero. */
-static uint32_t drv8874_stm32g0_duty_to_compare(uint32_t period_ticks, drv8874_duty_t duty)
-{
-    /* Validated maxima: 65535 * 10000 = 655350000, within uint32_t. */
-    /* Duty zero maps to CCR=0; maximum duty maps to CCR=ARR+1. */
-    return (period_ticks * (uint32_t)duty) / DRV8874_DUTY_MAX;
-}
 
 /* Validate an input command and compute its register effect without writes. */
 static drv8874_port_result_t drv8874_stm32g0_prepare_input(
@@ -387,10 +403,10 @@ static drv8874_port_result_t drv8874_stm32g0_prepare_input(
             effect->compare = endpoint->resource.pwm.period_ticks;
             break;
         case DRV8874_INPUT_PWM:
-            effect->compare = drv8874_stm32g0_duty_to_compare(
-                endpoint->resource.pwm.period_ticks,
-                command->duty
-            );
+            if (!drv8874_stm32g0_pwm_compare(
+                    endpoint->resource.pwm.period_ticks, command->duty, &effect->compare)) {
+                return DRV8874_PORT_REJECTED;
+            }
             break;
         case DRV8874_INPUT_KIND_COUNT:
         default:
@@ -450,6 +466,24 @@ static void drv8874_stm32g0_latch_low_pwm_effects(
     }
 }
 
+/* Suppress update transfers while writing both preloaded CCRs; commit with UG. */
+static drv8874_port_result_t drv8874_stm32g0_commit_pair(
+    const drv8874_stm32g0_config_t *config,
+    const drv8874_stm32g0_input_effect_t effects[DRV8874_INPUT_COUNT]
+)
+{
+    if (!drv8874_stm32g0_pair_valid(config)) {
+        return DRV8874_PORT_ERROR;
+    }
+    TIM_TypeDef *timer = config->inputs[DRV8874_INPUT_1].resource.pwm.timer;
+    timer->CR1 |= TIM_CR1_UDIS;
+    drv8874_stm32g0_write_input(&config->inputs[DRV8874_INPUT_1], &effects[DRV8874_INPUT_1]);
+    drv8874_stm32g0_write_input(&config->inputs[DRV8874_INPUT_2], &effects[DRV8874_INPUT_2]);
+    timer->CR1 &= ~TIM_CR1_UDIS;
+    drv8874_stm32g0_force_timer_update(timer);
+    return DRV8874_PORT_OK;
+}
+
 /* Validate both commands before writing outputs in the required order. */
 static drv8874_port_result_t drv8874_stm32g0_apply_inputs(
     void *context,
@@ -477,6 +511,10 @@ static drv8874_port_result_t drv8874_stm32g0_apply_inputs(
         if (result != DRV8874_PORT_OK) {
             return result;
         }
+    }
+
+    if (adapter->config->coherent_pwm_pair) {
+        return drv8874_stm32g0_commit_pair(adapter->config, effects);
     }
 
     /* Phase 1: force low outputs and latch zero PWM before any high output. */
@@ -714,6 +752,10 @@ drv8874_result_t drv8874_stm32g0_port_init(
     if (config->current.read_current_ma != NULL) {
         constructed_port.capabilities |= DRV8874_CAP_CURRENT_READ;
         constructed_port.read_current_ma = drv8874_stm32g0_read_current_ma;
+    }
+
+    if (config->coherent_pwm_pair) {
+        constructed_port.capabilities |= DRV8874_CAP_PWM_PAIR;
     }
 
     *port = constructed_port;

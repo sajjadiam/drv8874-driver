@@ -124,6 +124,7 @@ typedef struct {
     drv8874_stm32g0_gpio_t sleep; /**< Optional active-low nSLEEP output. */
     drv8874_stm32g0_gpio_t fault; /**< Optional active-low nFAULT input. */
     drv8874_stm32g0_current_source_t current; /**< Optional calibrated-current provider. */
+    bool coherent_pwm_pair; /**< Opt in to common-timer paired updates. */
 } drv8874_stm32g0_config_t;
 
 /**
@@ -148,6 +149,9 @@ typedef struct {
  * @retval DRV8874_RESULT_INVALID_ARGUMENT Invalid signature or resource configuration.
  * @pre CubeMX peripheral setup is complete; call in application context.
  * @note For gated-exclusive PWM, CEN and selected CCxE must be clear and CCR zero.
+ * @note Coherent pair requires two PWM channels on one gated-exclusive timer, nSLEEP,
+ * no update IRQ/DMA/trigger consumers or other writers, and UDIS clear. Each pair commit
+ * generates UG (resets timer phase); do not use with shared timebases.
  * @warning Binding validates and reads registers only; it does not start PWM,
  * release nSLEEP, verify physical output safety, or grant motion permission.
  */

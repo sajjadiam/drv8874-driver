@@ -75,3 +75,7 @@ A01–A03 changes are documented in [LIFECYCLE_HARDENING.md](LIFECYCLE_HARDENING
 ## A06/A07 increment
 
 [IMODE and recovery](IMODE_RECOVERY.md) implements explicit strap configuration, derived mode information, conservative CBC duty and fault handling, and timed latched-off sleep reset. Host verification is pending. Actual CBC fault discrimination, board recovery and PWM quantization remain open. A08–A11 remain open.
+
+## A08 increment
+
+[Modulation and quantization](PWM_MODULATION.md) adds drive/brake, logical duty mapping, an opt-in coherent STM32G0 paired update and host-tested pure compare calculation. Host CI for this increment and target waveform verification remain pending. A09–A11 remain open.

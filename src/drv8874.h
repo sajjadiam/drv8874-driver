@@ -76,6 +76,13 @@ typedef enum {
     DRV8874_CONTROL_MODE_COUNT /**< Number of control modes; not a runtime mode. */
 } drv8874_control_mode_t;
 
+/** @brief Inactive interval of directional PWM when PMODE is high. */
+typedef enum {
+    DRV8874_PWM_DRIVE_COAST = 0, /**< IN1/IN2 inactive interval is 00 (default). */
+    DRV8874_PWM_DRIVE_BRAKE, /**< IN1/IN2 inactive interval is 11; requires coherent pair port. */
+    DRV8874_PWM_MODE_COUNT /**< Sentinel. */
+} drv8874_pwm_mode_t;
+
 /** @brief Physical IMODE strap, fixed by the board (TI SLVSF66A Table 6). */
 typedef enum {
     DRV8874_IMODE_UNSPECIFIED = 0, /**< Invalid configuration; strap must be declared. */
@@ -178,6 +185,8 @@ typedef struct {
  * @note Both delays must be less than 2^31 microseconds for wrap-safe comparisons.
  * If nSLEEP control is available, wake_delay_us must be at least DRV8874_WAKE_MIN_US.
  * With sleep-control capability, both safe actions must be DRV8874_SAFE_SLEEP.
+ * pwm_mode defaults to drive/coast and is only selectable in PWM control mode.
+ * Drive/brake requires DRV8874_CAP_PWM_PAIR. PH/EN always uses drive/brake.
  * IMODE must match the hardware strap. Manual monitoring treats CBC indications as
  * ambiguous and conservatively latches them; disabled monitoring needs external protection.
  */
@@ -185,6 +194,7 @@ typedef struct {
     drv8874_port_t port; /**< Platform hardware abstraction. */
     drv8874_control_mode_t control_mode; /**< Selected DRV8874 control mode. */
     drv8874_imode_t imode; /**< Required board IMODE strap; not a software register. */
+    drv8874_pwm_mode_t pwm_mode; /**< PWM control mode only; PH/EN always uses brake decay. */
     drv8874_safe_action_t initial_action; /**< Action executed during initialization. */
     drv8874_safe_action_t fault_action; /**< Action executed when fault becomes active. */
     drv8874_fault_policy_t fault_policy; /**< Disabled or manual-latched fault monitoring. */
@@ -295,7 +305,9 @@ drv8874_result_t drv8874_sleep(drv8874_t *driver);
  * @brief Apply a nonzero directional drive command in PH/EN or PWM mode.
  * @param[in,out] driver Initialized driver instance.
  * @param[in] direction Electrical direction, not a door OPEN/CLOSE designation.
- * @param[in] duty Normalized duty in 1..DRV8874_DUTY_MAX.
+ * @param[in] duty Logical drive fraction in 1..DRV8874_DUTY_MAX, not physical pin duty.
+ * @note Zero is invalid; request explicit brake or coast instead. A clean port rejection
+ * leaves the previously accepted output unchanged and returns UNSUPPORTED.
  * @return OK or a validation, state, fault, capability or port error.
  * @pre Awake in a directional idle or driving state, with no blocking fault.
  * @warning Reversal while driving with nonzero duty is rejected.

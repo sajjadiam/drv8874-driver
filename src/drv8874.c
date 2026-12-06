@@ -28,6 +28,7 @@ static drv8874_result_t drv8874_map_port_result(drv8874_port_result_t result)
         case DRV8874_PORT_OK:
             return DRV8874_RESULT_OK;
         case DRV8874_PORT_UNSUPPORTED:
+        case DRV8874_PORT_REJECTED:
             return DRV8874_RESULT_UNSUPPORTED;
         case DRV8874_PORT_INHIBITED:
             return DRV8874_RESULT_FAULT_ACTIVE;
@@ -71,7 +72,7 @@ static drv8874_result_t drv8874_validate_config(const drv8874_config_t *config)
         DRV8874_CAP_PWM_IN2 |
         DRV8874_CAP_SLEEP_CONTROL |
         DRV8874_CAP_FAULT_READ |
-        DRV8874_CAP_CURRENT_READ | DRV8874_CAP_FAULT_GUARD;
+        DRV8874_CAP_CURRENT_READ | DRV8874_CAP_FAULT_GUARD | DRV8874_CAP_PWM_PAIR;
     drv8874_capabilities_t capabilities;
 
     if (config == NULL) {
@@ -81,6 +82,7 @@ static drv8874_result_t drv8874_validate_config(const drv8874_config_t *config)
     capabilities = config->port.capabilities;
 
     if (((unsigned int)config->control_mode >= (unsigned int)DRV8874_CONTROL_MODE_COUNT) ||
+       ((unsigned int)config->pwm_mode >= (unsigned int)DRV8874_PWM_MODE_COUNT) ||
        ((unsigned int)config->imode <= (unsigned int)DRV8874_IMODE_UNSPECIFIED) ||
        ((unsigned int)config->imode >= (unsigned int)DRV8874_IMODE_COUNT) ||
        ((unsigned int)config->initial_action >= (unsigned int)DRV8874_SAFE_ACTION_COUNT) ||
@@ -129,6 +131,12 @@ static drv8874_result_t drv8874_validate_config(const drv8874_config_t *config)
     if ((config->control_mode == DRV8874_CONTROL_PWM) &&
        ((capabilities & (DRV8874_CAP_PWM_IN1 | DRV8874_CAP_PWM_IN2)) !=
         (DRV8874_CAP_PWM_IN1 | DRV8874_CAP_PWM_IN2))) {
+        return DRV8874_RESULT_UNSUPPORTED;
+    }
+
+    if ((config->pwm_mode == DRV8874_PWM_DRIVE_BRAKE) &&
+       ((config->control_mode != DRV8874_CONTROL_PWM) ||
+        ((capabilities & DRV8874_CAP_PWM_PAIR) == 0U))) {
         return DRV8874_RESULT_UNSUPPORTED;
     }
 
@@ -369,13 +377,16 @@ static drv8874_result_t drv8874_apply_input_commands(
     const drv8874_input_command_t inputs[DRV8874_INPUT_COUNT]
 )
 {
-    drv8874_result_t result = drv8874_map_port_result(
-        driver->config.port.apply_inputs(
-            driver->config.port.context,
-            &inputs[DRV8874_INPUT_1],
-            &inputs[DRV8874_INPUT_2]
-        )
+    const drv8874_port_result_t port_result = driver->config.port.apply_inputs(
+        driver->config.port.context,
+        &inputs[DRV8874_INPUT_1],
+        &inputs[DRV8874_INPUT_2]
     );
+    const drv8874_result_t result = drv8874_map_port_result(port_result);
+
+    if (port_result == DRV8874_PORT_REJECTED) {
+        return drv8874_record_runtime_error(driver, result);
+    }
 
     if (result != DRV8874_RESULT_OK) {
         return drv8874_enter_output_fault(driver, result);
@@ -817,6 +828,34 @@ drv8874_result_t drv8874_sleep(drv8874_t *driver)
     return DRV8874_RESULT_OK;
 }
 
+/* Map logical drive fraction to inputs (TI SLVSF66A tables 3 and 4). */
+static void drv8874_encode_drive(
+    const drv8874_config_t *config,
+    drv8874_direction_t direction,
+    drv8874_duty_t duty,
+    drv8874_input_command_t inputs[DRV8874_INPUT_COUNT]
+)
+{
+    const drv8874_input_t drive_pin = direction == DRV8874_DIRECTION_FORWARD ?
+        DRV8874_INPUT_1 : DRV8874_INPUT_2;
+    const drv8874_input_t other_pin = direction == DRV8874_DIRECTION_FORWARD ?
+        DRV8874_INPUT_2 : DRV8874_INPUT_1;
+
+    if (config->control_mode == DRV8874_CONTROL_PH_EN) {
+        inputs[DRV8874_INPUT_1].kind = DRV8874_INPUT_PWM;
+        inputs[DRV8874_INPUT_1].duty = duty;
+        inputs[DRV8874_INPUT_2].kind = direction == DRV8874_DIRECTION_FORWARD ?
+            DRV8874_INPUT_HIGH : DRV8874_INPUT_LOW;
+    } else if (config->pwm_mode == DRV8874_PWM_DRIVE_BRAKE) {
+        inputs[drive_pin].kind = DRV8874_INPUT_HIGH;
+        inputs[other_pin].kind = DRV8874_INPUT_PWM;
+        inputs[other_pin].duty = (drv8874_duty_t)(DRV8874_DUTY_MAX - duty);
+    } else {
+        inputs[drive_pin].kind = DRV8874_INPUT_PWM;
+        inputs[drive_pin].duty = duty;
+    }
+}
+
 /* =========================================================================
  * API 05: drv8874_drive
  * ========================================================================= */
@@ -871,20 +910,7 @@ drv8874_result_t drv8874_drive(
         return drv8874_record_runtime_error(driver, DRV8874_RESULT_INVALID_STATE);
     }
 
-    if (driver->config.control_mode == DRV8874_CONTROL_PH_EN) {
-        inputs[DRV8874_INPUT_1].kind = DRV8874_INPUT_PWM;
-        inputs[DRV8874_INPUT_1].duty = duty;
-        inputs[DRV8874_INPUT_2].kind =
-            (direction == DRV8874_DIRECTION_FORWARD)
-                ? DRV8874_INPUT_HIGH
-                : DRV8874_INPUT_LOW;
-    } else if (direction == DRV8874_DIRECTION_FORWARD) {
-        inputs[DRV8874_INPUT_1].kind = DRV8874_INPUT_PWM;
-        inputs[DRV8874_INPUT_1].duty = duty;
-    } else {
-        inputs[DRV8874_INPUT_2].kind = DRV8874_INPUT_PWM;
-        inputs[DRV8874_INPUT_2].duty = duty;
-    }
+    drv8874_encode_drive(&driver->config, direction, duty, inputs);
 
     result = drv8874_apply_input_commands(driver, inputs);
     if (result != DRV8874_RESULT_OK) {

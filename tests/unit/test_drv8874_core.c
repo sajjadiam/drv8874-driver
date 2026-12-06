@@ -1,6 +1,7 @@
 /** @file test_drv8874_core.c @brief Host tests for the portable DRV8874 core. */
 /* Each named scenario executes in a fresh host process; no physical hardware is involved. */
 #include "drv8874.h"
+#include "../../ports/stm32/drv8874_stm32g0_pwm.h"
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -21,6 +22,7 @@ typedef struct {
     bool fail_take;
     bool edge_on_rearm;
     bool partial_write;
+    bool reject_inputs;
     unsigned input_calls;
     unsigned sleep_calls;
     unsigned fault_reads;
@@ -39,6 +41,9 @@ static drv8874_port_result_t fake_apply(
     if (port->guarded && port->inhibited &&
         (input1->kind != DRV8874_INPUT_LOW || input2->kind != DRV8874_INPUT_LOW)) {
         return DRV8874_PORT_INHIBITED;
+    }
+    if (port->reject_inputs) {
+        return DRV8874_PORT_REJECTED;
     }
     if (port->fail_inputs) {
         if (port->partial_write) {
@@ -1284,6 +1289,113 @@ static void test_reset_without_sleep(void)
     assert(driver.fault_latched && port.sleep_calls == 0U);
 }
 
+/* Drive/brake complements pin duty and keeps logical duty in the snapshot. */
+static void test_pwm_drive_brake(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = ph_en_config(&port);
+    drv8874_snapshot_t snap;
+    cfg.control_mode = DRV8874_CONTROL_PWM;
+    cfg.pwm_mode = DRV8874_PWM_DRIVE_BRAKE;
+    cfg.port.capabilities |= DRV8874_CAP_PWM_IN2 | DRV8874_CAP_PWM_PAIR;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    wake_ready(&driver);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 2500U) == DRV8874_RESULT_OK);
+    assert(port.inputs[0].kind == DRV8874_INPUT_HIGH);
+    assert(port.inputs[1].kind == DRV8874_INPUT_PWM && port.inputs[1].duty == 7500U);
+    assert(drv8874_get_snapshot(&driver, &snap) == DRV8874_RESULT_OK);
+    assert(snap.commanded_duty == 2500U);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_REVERSE, 2500U) ==
+           DRV8874_RESULT_INVALID_STATE);
+    assert(drv8874_brake(&driver) == DRV8874_RESULT_OK);
+    assert(port.inputs[0].kind == DRV8874_INPUT_HIGH && port.inputs[1].kind == DRV8874_INPUT_HIGH);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_REVERSE, 2500U) == DRV8874_RESULT_OK);
+    assert(port.inputs[1].kind == DRV8874_INPUT_HIGH);
+    assert(port.inputs[0].kind == DRV8874_INPUT_PWM && port.inputs[0].duty == 7500U);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_REVERSE, DRV8874_DUTY_MAX) ==
+           DRV8874_RESULT_OK);
+    assert(port.inputs[0].duty == 0U);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_REVERSE, 0U) ==
+           DRV8874_RESULT_INVALID_ARGUMENT);
+    assert(drv8874_coast(&driver) == DRV8874_RESULT_OK);
+    assert(port.inputs[0].kind == DRV8874_INPUT_LOW && port.inputs[1].kind == DRV8874_INPUT_LOW);
+}
+
+/* No drive/brake configuration is accepted without the explicit port capability. */
+static void test_pwm_pair_capability(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = ph_en_config(&port);
+    cfg.control_mode = DRV8874_CONTROL_PWM;
+    cfg.port.capabilities |= DRV8874_CAP_PWM_IN2;
+    cfg.pwm_mode = DRV8874_PWM_DRIVE_BRAKE;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_UNSUPPORTED);
+    cfg.pwm_mode = DRV8874_PWM_MODE_COUNT;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_INVALID_ARGUMENT);
+    cfg.control_mode = DRV8874_CONTROL_PH_EN;
+    cfg.pwm_mode = DRV8874_PWM_DRIVE_BRAKE;
+    cfg.port.capabilities |= DRV8874_CAP_PWM_PAIR;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_UNSUPPORTED);
+    assert(port.input_calls == 0U && port.sleep_calls == 0U);
+}
+
+/* CBC full drive is unsupported even though the complemented pin would be low. */
+static void test_pwm_brake_cbc(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = ph_en_config(&port);
+    cfg.control_mode = DRV8874_CONTROL_PWM;
+    cfg.pwm_mode = DRV8874_PWM_DRIVE_BRAKE;
+    cfg.imode = DRV8874_IMODE_62K;
+    cfg.port.capabilities |= DRV8874_CAP_PWM_IN2 | DRV8874_CAP_PWM_PAIR;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    wake_ready(&driver);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, DRV8874_DUTY_MAX) ==
+           DRV8874_RESULT_UNSUPPORTED);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 9999U) == DRV8874_RESULT_OK);
+    assert(port.inputs[1].duty == 1U);
+}
+
+/* A pre-write rejection keeps the previous command and does not fabricate a hardware fault. */
+static void test_pwm_clean_rejection(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    init_clean(&driver, &port);
+    wake_ready(&driver);
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 3000U) == DRV8874_RESULT_OK);
+    port.reject_inputs = true;
+    assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 1U) ==
+           DRV8874_RESULT_UNSUPPORTED);
+    assert(driver.commanded_duty == 3000U && !driver.fault_latched);
+    assert(port.inputs[0].duty == 3000U);
+}
+
+/* Test the actual adapter's pure compare conversion over every normalized duty. */
+static void test_pwm_quantization(void)
+{
+    const uint32_t periods[] = {1U, 2U, 17U, 100U, 10000U, 65535U};
+    uint32_t compare = 123U;
+    for (size_t i = 0U; i < sizeof(periods) / sizeof(periods[0]); ++i) {
+        for (uint32_t duty = 0U; duty <= DRV8874_DUTY_MAX; ++duty) {
+            const uint32_t expected = periods[i] * duty / DRV8874_DUTY_MAX;
+            const bool valid = duty == 0U || duty == DRV8874_DUTY_MAX ||
+                               (expected != 0U && expected < periods[i]);
+            compare = UINT32_MAX;
+            assert(drv8874_stm32g0_pwm_compare(periods[i], (drv8874_duty_t)duty, &compare)
+                   == valid);
+            assert(compare == (valid ? expected : UINT32_MAX));
+        }
+    }
+    assert(!drv8874_stm32g0_pwm_compare(0U, 1U, &compare));
+    assert(!drv8874_stm32g0_pwm_compare(65536U, 1U, &compare));
+    assert(!drv8874_stm32g0_pwm_compare(100U, 10001U, &compare));
+    assert(!drv8874_stm32g0_pwm_compare(100U, 1U, NULL));
+}
+
 typedef void (*test_fn_t)(void);
 typedef struct {
     const char *name;
@@ -1333,7 +1445,12 @@ static const test_entry_t tests[] = {
     {"cbc_conservative_fault", test_cbc_conservative_fault},
     {"latched_reset", test_latched_reset},
     {"latched_reset_persistent", test_latched_reset_persistent},
-    {"reset_without_sleep", test_reset_without_sleep}
+    {"reset_without_sleep", test_reset_without_sleep},
+    {"pwm_drive_brake", test_pwm_drive_brake},
+    {"pwm_pair_capability", test_pwm_pair_capability},
+    {"pwm_brake_cbc", test_pwm_brake_cbc},
+    {"pwm_clean_rejection", test_pwm_clean_rejection},
+    {"pwm_quantization", test_pwm_quantization}
 };
 
 int main(int argc, char **argv)

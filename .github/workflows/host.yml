@@ -2,9 +2,9 @@ name: Host C11 checks
 
 on:
   push:
-    paths: ['src/**', 'tests/**', '.github/workflows/host.yml']
+    paths: ['src/**', 'ports/**', 'tests/**', '.github/workflows/host.yml']
   pull_request:
-    paths: ['src/**', 'tests/**', '.github/workflows/host.yml']
+    paths: ['src/**', 'ports/**', 'tests/**', '.github/workflows/host.yml']
   workflow_dispatch:
 
 permissions:

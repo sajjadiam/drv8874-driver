@@ -9,7 +9,7 @@
 #include <stdint.h>
 
 /** @brief Portable driver API major version. */
-#define DRV8874_API_VERSION_MAJOR (5U)
+#define DRV8874_API_VERSION_MAJOR (6U)
 /** @brief Portable driver API minor version. */
 #define DRV8874_API_VERSION_MINOR (0U)
 /** @brief Maximum normalized duty representing 100.00 percent. */
@@ -21,5 +21,8 @@
 #define DRV8874_WAKE_MIN_US UINT32_C(1000)
 /** @brief Minimum sleep-entry guard, TI SLVSF66A section 6.5 (tSLEEP max 1 ms). */
 #define DRV8874_SLEEP_MIN_US UINT32_C(1000)
+
+/** @brief Maximum recommended PWM input frequency (TI SLVSF66A section 6.3). */
+#define DRV8874_PWM_MAX_HZ UINT32_C(100000)
 
 #endif /* DRV8874_CONFIG_H */

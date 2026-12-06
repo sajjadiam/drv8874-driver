@@ -28,13 +28,16 @@ typedef uint32_t drv8874_capabilities_t;
 #define DRV8874_CAP_CURRENT_READ  (1UL << 4)
 /** @brief Port owns a sticky edge mailbox and a dominant, race-safe output inhibit. */
 #define DRV8874_CAP_FAULT_GUARD   (1UL << 5)
+/** @brief Both PWM inputs can be updated coherently for drive/brake transitions. */
+#define DRV8874_CAP_PWM_PAIR      (1UL << 6)
 
 /** @brief Result contract implemented by platform-port callbacks. */
 typedef enum {
     DRV8874_PORT_OK = 0, /**< Port operation completed successfully. */
     DRV8874_PORT_UNSUPPORTED, /**< Requested hardware operation is unavailable. */
     DRV8874_PORT_ERROR, /**< Platform hardware/I/O operation failed. */
-    DRV8874_PORT_INHIBITED /**< Guard refused an operation; no authorization was granted. */
+    DRV8874_PORT_INHIBITED, /**< Guard refused an operation; no authorization was granted. */
+    DRV8874_PORT_REJECTED /**< Rejected before writes; previous output remains unchanged. */
 } drv8874_port_result_t;
 
 /** @brief Logical DRV8874 input index. */
@@ -61,6 +64,12 @@ typedef struct {
 /**
  * @brief Apply both logical input commands in a hardware-safe order.
  * @note One callback is not a guarantee of simultaneous hardware writes.
+ * PWM_PAIR requires coherent activation of both inputs at a common update boundary,
+ * without an unintended opposite-direction intermediate state. Static brake/coast
+ * must be committed before reporting success. PWM 0/MAX denote constant levels;
+ * intermediate duty must preserve both levels or return REJECTED before any write.
+ * REJECTED must not conceal I/O failures or guard assertions; previous output may drive.
+ * The port must validate actual clock, frequency and minimum usable pulse widths.
  * @param[in,out] context Opaque port context; may reference mutable hardware state.
  * @param[in] input1 Command for IN1.
  * @param[in] input2 Command for IN2.
