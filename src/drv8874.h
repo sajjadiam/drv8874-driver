@@ -51,6 +51,8 @@ typedef uint32_t drv8874_events_t;
 #define DRV8874_EVENT_IO_ERROR           (1UL << 6)
 /** @brief An attempted fail-closed output action also failed; physical state uncertain. */
 #define DRV8874_EVENT_INHIBIT_ERROR      (1UL << 7)
+/** @brief Ambiguous nFAULT assertion observed during an explicitly enabled wake window. */
+#define DRV8874_EVENT_WAKE_INDICATION   (1UL << 8)
 
 /** @brief Result codes returned by portable driver operations. */
 typedef enum {
@@ -191,6 +193,8 @@ typedef struct {
  * With sleep-control capability, both safe actions must be DRV8874_SAFE_SLEEP.
  * pwm_mode defaults to drive/coast and is only selectable in PWM control mode.
  * Drive/brake requires DRV8874_CAP_PWM_PAIR. PH/EN always uses drive/brake.
+ * WAKE_OBSERVATION is opt-in through the port and incompatible with independent mode.
+ * It records ambiguous startup indications separately; it does not identify their cause.
  * IMODE must match the hardware strap. Manual monitoring treats CBC indications as
  * ambiguous and conservatively latches them; disabled monitoring needs external protection.
  */

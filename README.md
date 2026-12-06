@@ -4,7 +4,7 @@
 
 Portable embedded C driver for the Texas Instruments DRV8874 single H-bridge motor driver.
 
-**Status: development baseline (core API 9.0). Not a validated release.**
+**Status: development baseline (core API 10.0). Not a validated release.**
 
 The project targets all three DRV8874 hardware control modes with an MCU-independent, non-blocking core and separate platform adapters.
 
@@ -156,3 +156,5 @@ See [STM32G030 PH/EN example](examples/stm32g030_ph_en/README.md) for explicit s
 ## Hardware validation
 
 [Hardware validation protocol](docs/HARDWARE_VALIDATION.md) and [results template](docs/HIL_RESULTS_TEMPLATE.csv) define real-board test prerequisites, acceptance and evidence. No physical tests have been executed. All software workflows passed on ce15795708aa7489d1f72f2a694f0d800e04b34a (65 core scenarios and 12 register/integration groups per compiler, ARM object compile and GCC analyzer).
+
+Optional board-qualified wake observation: see [RC10 policy](docs/WAKE_OBSERVATION.md). Strict default unchanged. Rebuild consumers for changed port/adapter layouts.

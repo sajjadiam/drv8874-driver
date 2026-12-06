@@ -245,6 +245,68 @@ static void test_integration_example(void)
            DRV8874_RESULT_FAULT_ACTIVE);
 }
 
+/* Exercise startup evidence on the actual adapter, without claiming physical timing. */
+static void test_wake_observation(void)
+{
+    drv8874_stm32g0_config_t hw = fixture(TIM3);
+    drv8874_stm32g0_adapter_t adapter = {0};
+    drv8874_port_t port = {0};
+    const drv8874_input_command_t high = {DRV8874_INPUT_HIGH, 0U};
+    const drv8874_input_command_t low = {DRV8874_INPUT_LOW, 0U};
+    bool pending = false;
+    bool observed = false;
+    hw.exti_fault_guard = true;
+    hw.observe_wake_indications = true;
+    hw.fault.port = GPIOA;
+    mock_gpioa = (GPIO_TypeDef){.IDR = 8U};
+    mock_exti = (EXTI_TypeDef){.FTSR1 = 8U, .IMR1 = 8U};
+    assert(drv8874_stm32g0_port_init(&adapter, &hw, &port) == DRV8874_RESULT_OK);
+    assert(port.rearm(port.context) == DRV8874_PORT_OK);
+    assert(port.set_sleep(port.context, false) == DRV8874_PORT_OK);
+    assert(adapter.wake_observing && TIM3->CCR1 == 0U);
+    mock_exti.FPR1 = 8U;
+    assert(drv8874_stm32g0_fault_irq(&adapter));
+    mock_exti.FPR1 = 0U;
+    assert(adapter.wake_indication && !adapter.guard_inhibited);
+    assert(port.take_fault(port.context, &pending) == DRV8874_PORT_OK && !pending);
+    assert(port.apply_inputs(port.context, &high, &low) == DRV8874_PORT_INHIBITED);
+    assert(port.finish_wake(port.context, &observed) == DRV8874_PORT_OK && observed);
+    mock_exti.FPR1 = 8U;
+    assert(drv8874_stm32g0_fault_irq(&adapter));
+    mock_exti.FPR1 = 0U;
+    assert(adapter.guard_inhibited);
+    assert(port.take_fault(port.context, &pending) == DRV8874_PORT_OK && pending);
+}
+
+static void test_wake_persistent(void)
+{
+    drv8874_stm32g0_config_t hw = fixture(TIM3);
+    drv8874_stm32g0_adapter_t adapter = {0};
+    drv8874_port_t port = {0};
+    bool observed = false;
+    bool pending = false;
+    hw.exti_fault_guard = true;
+    hw.observe_wake_indications = true;
+    hw.fault.port = GPIOA;
+    mock_gpioa = (GPIO_TypeDef){.IDR = 8U};
+    mock_exti = (EXTI_TypeDef){.FTSR1 = 8U, .IMR1 = 8U};
+    assert(drv8874_stm32g0_port_init(&adapter, &hw, &port) == DRV8874_RESULT_OK);
+    assert(port.rearm(port.context) == DRV8874_PORT_OK);
+    assert(port.set_sleep(port.context, false) == DRV8874_PORT_OK);
+    mock_gpioa.IDR = 0U;
+    assert(port.finish_wake(port.context, &observed) == DRV8874_PORT_INHIBITED);
+    assert(adapter.guard_inhibited && !adapter.wake_observing);
+    assert(port.take_fault(port.context, &pending) == DRV8874_PORT_OK && pending);
+    mock_gpioa.IDR = 8U;
+    assert(port.rearm(port.context) == DRV8874_PORT_OK);
+    assert(port.set_sleep(port.context, false) == DRV8874_PORT_OK);
+    mock_exti.FPR1 = 8U;
+    assert(drv8874_stm32g0_fault_irq(&adapter));
+    mock_exti.FPR1 = 0U;
+    assert(port.set_sleep(port.context, true) == DRV8874_PORT_OK);
+    assert(port.take_fault(port.context, &pending) == DRV8874_PORT_OK && pending);
+}
+
 int main(void)
 {
     test_binding();
@@ -259,6 +321,8 @@ int main(void)
     test_exclusive_timer();
     test_invalid_runtime_channel();
     test_integration_example();
-    puts("PASS: STM32 register checks (12 groups)");
+    test_wake_observation();
+    test_wake_persistent();
+    puts("PASS: STM32 register checks (14 groups)");
     return 0;
 }

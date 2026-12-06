@@ -129,6 +129,7 @@ typedef struct {
     drv8874_stm32g0_current_source_t current; /**< Optional calibrated-current provider. */
     bool coherent_pwm_pair; /**< Opt in to common-timer paired updates. */
     bool exti_fault_guard; /**< Opt in to bounded-latency EXTI software inhibition. */
+    bool observe_wake_indications; /**< Explicit board-qualified full-bridge startup policy; default strict. */
 } drv8874_stm32g0_config_t;
 
 /**
@@ -141,6 +142,8 @@ typedef struct {
     const drv8874_stm32g0_config_t *config; /**< Borrowed stable configuration pointer. */
     volatile bool guard_inhibited; /**< Protected by PRIMASK on the single core. */
     volatile bool fault_pending; /**< Coalesced EXTI assertion mailbox. */
+    volatile bool wake_observing; /**< Startup interval with non-low writes blocked. */
+    volatile bool wake_indication; /**< Sticky ambiguous startup assertion. */
 } drv8874_stm32g0_adapter_t;
 
 /**
@@ -162,6 +165,9 @@ typedef struct {
  * @note EXTI guard requires dedicated fault line, falling trigger, rising disabled,
  * matching GPIO mux, IMR1 unmasked, sleep output latch low, and board IRQ routing.
  * Start inhibited; explicit core latch clear/ACK is required before first wake.
+ * observe_wake_indications requires EXTI, full-bridge PMODE and board qualification.
+ * The low input pair must be appropriate for the actual load. Independent motion
+ * protection is required; startup indication cause is not identifiable from nFAULT.
  * @warning Binding validates and reads registers only; it does not start PWM,
  * release nSLEEP, verify physical output safety, or grant motion permission.
  */

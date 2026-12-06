@@ -65,3 +65,7 @@ Revision ce15795708aa7489d1f72f2a694f0d800e04b34a: host 47647242237, STM32 47647
 ## Vendor evidence follow-up
 
 [Datasheet test coverage](DATASHEET_TEST_COVERAGE.md) maps TI evidence to HIL and identifies RC10: startup nFAULT transient in Fig.28 can abort guarded wake. Open release blocker; source unchanged and physical reproduction pending. No HIL row marked PASS.
+
+## RC10 software increment
+
+Optional startup observation implemented; strict default retained. See [startup observation](WAKE_OBSERVATION.md). CI and physical qualification pending; RC10 remains a release blocker.

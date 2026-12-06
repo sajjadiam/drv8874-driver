@@ -75,7 +75,7 @@ static drv8874_result_t drv8874_validate_config(const drv8874_config_t *config)
         DRV8874_CAP_SLEEP_CONTROL |
         DRV8874_CAP_FAULT_READ |
         DRV8874_CAP_CURRENT_READ | DRV8874_CAP_FAULT_GUARD | DRV8874_CAP_PWM_PAIR |
-        DRV8874_CAP_IPROPI_RAW;
+        DRV8874_CAP_IPROPI_RAW | DRV8874_CAP_WAKE_OBSERVATION;
     drv8874_capabilities_t capabilities;
 
     if (config == NULL) {
@@ -113,6 +113,16 @@ static drv8874_result_t drv8874_validate_config(const drv8874_config_t *config)
        (((capabilities & DRV8874_CAP_IPROPI_RAW) != 0U) !=
         (config->port.read_ipropi_raw != NULL))) {
         return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+
+    if (((capabilities & DRV8874_CAP_WAKE_OBSERVATION) != 0U) !=
+        (config->port.finish_wake != NULL)) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+    if ((capabilities & DRV8874_CAP_WAKE_OBSERVATION) != 0U &&
+        (((capabilities & DRV8874_CAP_FAULT_GUARD) == 0U) ||
+         config->control_mode == DRV8874_CONTROL_INDEPENDENT)) {
+        return DRV8874_RESULT_UNSUPPORTED;
     }
 
     if ((capabilities & DRV8874_CAP_FAULT_GUARD) != 0U) {
@@ -756,9 +766,21 @@ static drv8874_result_t drv8874_complete_wake(drv8874_t *driver, uint32_t now_us
     drv8874_result_t result;
     drv8874_state_t awake_state;
     bool fault_active;
+    bool observed = false;
 
     if (!drv8874_deadline_reached(now_us, driver->next_deadline_us)) {
         return DRV8874_RESULT_IN_PROGRESS;
+    }
+    if ((driver->config.port.capabilities & DRV8874_CAP_WAKE_OBSERVATION) != 0U) {
+        result = drv8874_map_port_result(
+            driver->config.port.finish_wake(driver->config.port.context, &observed)
+        );
+        if (result != DRV8874_RESULT_OK) {
+            return drv8874_abort_wake(driver, result);
+        }
+        if (observed) {
+            driver->pending_events |= DRV8874_EVENT_WAKE_INDICATION;
+        }
     }
     if (driver->config.fault_policy == DRV8874_FAULT_LATCH_MANUAL) {
         result = drv8874_read_fault_level(driver, &fault_active);
@@ -769,6 +791,11 @@ static drv8874_result_t drv8874_complete_wake(drv8874_t *driver, uint32_t now_us
         if (result != DRV8874_RESULT_OK) {
             return result;
         }
+    }
+    /* Any edge after observation closure belongs to the operational guard. */
+    result = drv8874_consume_fault(driver, now_us, true);
+    if (result != DRV8874_RESULT_OK) {
+        return result;
     }
     awake_state = drv8874_awake_state_for_mode(driver->config.control_mode);
     if (awake_state == DRV8874_STATE_COUNT) {
@@ -1127,6 +1154,13 @@ drv8874_result_t drv8874_poll_fault(drv8874_t *driver, uint32_t now_us)
         return drv8874_record_runtime_error(driver, DRV8874_RESULT_UNSUPPORTED);
     }
 
+    /* The observing port captures startup evidence; a live low is not classified
+     * by polling until finish_wake closes that explicitly selected interval. */
+    if ((driver->config.port.capabilities & DRV8874_CAP_WAKE_OBSERVATION) != 0U &&
+        (driver->runtime_state == DRV8874_STATE_WAKE_ANCHOR ||
+         driver->runtime_state == DRV8874_STATE_WAKING)) {
+        return DRV8874_RESULT_IN_PROGRESS;
+    }
     result = drv8874_read_fault_level(driver, &fault_active);
     if (result != DRV8874_RESULT_OK) {
         return result;

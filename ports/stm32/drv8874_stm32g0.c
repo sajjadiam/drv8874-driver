@@ -398,6 +398,10 @@ static drv8874_result_t drv8874_stm32g0_validate_config(const drv8874_stm32g0_co
         return DRV8874_RESULT_INVALID_ARGUMENT;
     }
 
+    if (config->observe_wake_indications && !config->exti_fault_guard) {
+        return DRV8874_RESULT_INVALID_ARGUMENT;
+    }
+
     if (config->exti_fault_guard && !drv8874_stm32g0_guard_valid(config)) {
         return DRV8874_RESULT_INVALID_ARGUMENT;
     }
@@ -447,6 +451,12 @@ static void drv8874_stm32g0_guard_unlock(uint32_t saved)
 /* Inhibit through the independent nSLEEP GPIO; no timer RMW in ISR. */
 static void drv8874_stm32g0_guard_assert(drv8874_stm32g0_adapter_t *adapter)
 {
+    /* Aborting an observation must not silently discard its evidence. */
+    if (adapter->wake_observing && adapter->wake_indication) {
+        adapter->fault_pending = true;
+    }
+    adapter->wake_observing = false;
+    adapter->wake_indication = false;
     adapter->guard_inhibited = true;
     const drv8874_stm32g0_gpio_t *sleep = &adapter->config->sleep;
     sleep->port->BSRR = sleep->pin_mask << 16U;
@@ -458,7 +468,11 @@ static bool drv8874_stm32g0_guard_capture(drv8874_stm32g0_adapter_t *adapter)
     const uint32_t mask = adapter->config->fault.pin_mask;
     const bool edge = (EXTI->FPR1 & mask) != 0U;
     const bool active = (adapter->config->fault.port->IDR & mask) == 0U;
-    if (edge || (active && !adapter->guard_inhibited)) {
+    if (adapter->wake_observing) {
+        if (edge || active) {
+            adapter->wake_indication = true;
+        }
+    } else if (edge || (active && !adapter->guard_inhibited)) {
         drv8874_stm32g0_guard_assert(adapter);
         adapter->fault_pending = true;
     }
@@ -507,7 +521,7 @@ static drv8874_port_result_t drv8874_stm32g0_rearm(void *context)
     const uint32_t saved = drv8874_stm32g0_guard_lock();
     const drv8874_stm32g0_config_t *config = adapter->config;
     (void)drv8874_stm32g0_guard_capture(adapter);
-    if (!adapter->fault_pending && drv8874_stm32g0_guard_valid(config) &&
+    if (!adapter->wake_observing && !adapter->fault_pending && drv8874_stm32g0_guard_valid(config) &&
         (config->fault.port->IDR & config->fault.pin_mask) != 0U) {
         adapter->guard_inhibited = false;
         (void)drv8874_stm32g0_guard_capture(adapter);
@@ -836,7 +850,7 @@ static drv8874_port_result_t drv8874_stm32g0_guarded_apply(
     (void)drv8874_stm32g0_guard_capture(adapter);
     const bool safe_low = input1->kind == DRV8874_INPUT_LOW && input2->kind == DRV8874_INPUT_LOW;
     drv8874_port_result_t result = DRV8874_PORT_INHIBITED;
-    if (!adapter->guard_inhibited || safe_low) {
+    if ((!adapter->guard_inhibited && !adapter->wake_observing) || safe_low) {
         result = drv8874_stm32g0_apply_inputs(context, input1, input2);
         (void)drv8874_stm32g0_guard_capture(adapter);
         if (!safe_low && adapter->guard_inhibited) {
@@ -857,15 +871,74 @@ static drv8874_port_result_t drv8874_stm32g0_guarded_sleep(void *context, bool s
     const uint32_t saved = drv8874_stm32g0_guard_lock();
     (void)drv8874_stm32g0_guard_capture(adapter);
     drv8874_port_result_t result = DRV8874_PORT_INHIBITED;
-    if (sleep || !adapter->guard_inhibited) {
-        result = drv8874_stm32g0_set_sleep(context, sleep);
+    if (sleep) {
+        if (adapter->wake_observing && adapter->wake_indication) {
+            drv8874_stm32g0_guard_assert(adapter);
+        }
+        adapter->wake_observing = false;
+        adapter->wake_indication = false;
+        result = drv8874_stm32g0_set_sleep(context, true);
         (void)drv8874_stm32g0_guard_capture(adapter);
-        if (!sleep && adapter->guard_inhibited) {
+    } else if (!adapter->guard_inhibited && !adapter->wake_observing) {
+        if (adapter->config->observe_wake_indications) {
+            /* Explicitly commit 00 before opening observation. A prior edge stays strict. */
+            const drv8874_input_command_t low = {DRV8874_INPUT_LOW, 0U};
+            result = drv8874_stm32g0_apply_inputs(context, &low, &low);
+            (void)drv8874_stm32g0_guard_capture(adapter);
+            if (result != DRV8874_PORT_OK || adapter->guard_inhibited) {
+                drv8874_stm32g0_guard_assert(adapter);
+                drv8874_stm32g0_guard_unlock(saved);
+                return result == DRV8874_PORT_OK ? DRV8874_PORT_INHIBITED : result;
+            }
+            adapter->wake_indication = false;
+            adapter->wake_observing = true;
+        }
+        result = drv8874_stm32g0_set_sleep(context, false);
+        (void)drv8874_stm32g0_guard_capture(adapter);
+        if (result != DRV8874_PORT_OK) {
+            drv8874_stm32g0_guard_assert(adapter);
+        } else if (adapter->guard_inhibited) {
             result = DRV8874_PORT_INHIBITED;
         }
     }
     drv8874_stm32g0_guard_unlock(saved);
     return result;
+}
+
+/* Close observation under the same mask as capture; a persistent low is never accepted. */
+static drv8874_port_result_t drv8874_stm32g0_finish_wake(void *context, bool *observed)
+{
+    drv8874_stm32g0_adapter_t *adapter = drv8874_stm32g0_from_context(context);
+    if (adapter == NULL || observed == NULL || !adapter->config->observe_wake_indications) {
+        return DRV8874_PORT_ERROR;
+    }
+    const uint32_t saved = drv8874_stm32g0_guard_lock();
+    if (!adapter->wake_observing || adapter->guard_inhibited) {
+        drv8874_stm32g0_guard_assert(adapter);
+        drv8874_stm32g0_guard_unlock(saved);
+        return DRV8874_PORT_INHIBITED;
+    }
+    (void)drv8874_stm32g0_guard_capture(adapter);
+    const bool seen = adapter->wake_indication;
+    const uint32_t mask = adapter->config->fault.pin_mask;
+    if ((adapter->config->fault.port->IDR & mask) == 0U || adapter->fault_pending) {
+        adapter->fault_pending = true;
+        drv8874_stm32g0_guard_assert(adapter);
+        drv8874_stm32g0_guard_unlock(saved);
+        return DRV8874_PORT_INHIBITED;
+    }
+    adapter->wake_observing = false;
+    adapter->wake_indication = false;
+    /* New hardware pending or low level after closing belongs to strict monitoring. */
+    (void)drv8874_stm32g0_guard_capture(adapter);
+    if (adapter->guard_inhibited || adapter->fault_pending) {
+        drv8874_stm32g0_guard_assert(adapter);
+        drv8874_stm32g0_guard_unlock(saved);
+        return DRV8874_PORT_INHIBITED;
+    }
+    *observed = seen;
+    drv8874_stm32g0_guard_unlock(saved);
+    return DRV8874_PORT_OK;
 }
 
 /* Sample active-low nFAULT through the configured GPIO input. */
@@ -957,6 +1030,8 @@ drv8874_result_t drv8874_stm32g0_port_init(
     adapter->config = config;
     adapter->guard_inhibited = config->exti_fault_guard;
     adapter->fault_pending = false;
+    adapter->wake_observing = false;
+    adapter->wake_indication = false;
     adapter->signature = DRV8874_STM32G0_SIGNATURE;
 
     constructed_port.context = adapter;
@@ -997,6 +1072,10 @@ drv8874_result_t drv8874_stm32g0_port_init(
         constructed_port.force_inhibit = drv8874_stm32g0_force_inhibit;
         constructed_port.take_fault = drv8874_stm32g0_take_fault;
         constructed_port.rearm = drv8874_stm32g0_rearm;
+        if (config->observe_wake_indications) {
+            constructed_port.capabilities |= DRV8874_CAP_WAKE_OBSERVATION;
+            constructed_port.finish_wake = drv8874_stm32g0_finish_wake;
+        }
     }
 
     *port = constructed_port;

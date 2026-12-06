@@ -33,6 +33,8 @@ typedef uint32_t drv8874_capabilities_t;
 #define DRV8874_CAP_PWM_PAIR      (1UL << 6)
 /** @brief Port can publish a coherent, path-qualified raw IPROPI ADC sample. */
 #define DRV8874_CAP_IPROPI_RAW    (1UL << 7)
+/** @brief Explicit opt-in startup observation; guard captures while inputs stay low. */
+#define DRV8874_CAP_WAKE_OBSERVATION (1UL << 8)
 
 /** @brief Result contract implemented by platform-port callbacks. */
 typedef enum {
@@ -151,6 +153,20 @@ typedef drv8874_port_result_t (*drv8874_take_fault_fn)(void *context, bool *pend
 typedef drv8874_port_result_t (*drv8874_rearm_fn)(void *context);
 
 /**
+ * @brief Close the optional startup observation interval and arm normal fault capture.
+ * @param[in,out] context Opaque port context.
+ * @param[out] observed True on success if nFAULT asserted during startup observation.
+ * @return OK only after fresh healthy nFAULT, no operational pending fault, and normal guard armed.
+ * @warning Only for full-bridge boards that explicitly accept ambiguous startup indications
+ * while both inputs remain low and independently prevent unsafe motion. A recovered fault
+ * cannot be distinguished from an expected startup pulse by nFAULT alone.
+ * The port opens observation at sleep release, preserves all observed evidence, blocks
+ * non-low input writes until closure, and converts evidence to pending fault on cancellation.
+ * An edge after closure must be handled by the normal guard.
+ */
+typedef drv8874_port_result_t (*drv8874_finish_wake_fn)(void *context, bool *observed);
+
+/**
  * @brief Hardware abstraction supplied to the portable driver core.
  * @note The borrowed context must remain valid for the instance lifetime.
  * Optional callback presence must match its capability bit.
@@ -171,6 +187,7 @@ typedef struct {
     drv8874_take_fault_fn take_fault; /**< Optional sticky assertion mailbox. */
     drv8874_rearm_fn rearm; /**< Optional atomic guard acknowledgement. */
     drv8874_read_ipropi_raw_fn read_ipropi_raw; /**< Optional qualified ADC record provider. */
+    drv8874_finish_wake_fn finish_wake; /**< Optional startup observation closure. */
 } drv8874_port_t;
 
 #endif /* DRV8874_PORT_H */
