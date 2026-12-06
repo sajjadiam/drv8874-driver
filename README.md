@@ -4,7 +4,7 @@
 
 Portable embedded C driver for the Texas Instruments DRV8874 single H-bridge motor driver.
 
-**Status: imported development baseline (core API 4.0). Not a validated release.**
+**Status: imported development baseline (core API 5.0). Not a validated release.**
 
 The project targets all three DRV8874 hardware control modes with an MCU-independent, non-blocking core and separate platform adapters.
 
@@ -116,3 +116,7 @@ This independent project is not affiliated with or endorsed by Texas Instruments
 ## API 4.0 fault guard
 
 Optional `DRV8874_CAP_FAULT_GUARD` ports own a sticky assertion mailbox and dominant output gate. See [fault guard contract](docs/FAULT_GUARD.md). Existing STM32G0 adapter remains polling-only; guarded hardware is not yet qualified. Command output errors latch and request safe action; snapshot `output_uncertain` and `DRV8874_EVENT_INHIBIT_ERROR` report failed safe transactions. Rebuild consumers for the new port/instance layout.
+
+## API 5.0 IMODE and recovery
+
+Declare the physical strap in `config.imode` (`DRV8874_IMODE_GND`, `_20K`, `_62K`, `_HIZ`); unspecified is rejected. `drv8874_get_imode_info()` reports configured behavior. CBC directional full duty is unsupported; manual nFAULT monitoring is conservative because CBC chopping and faults share the signal. Latched-off recovery now starts a timed sleep reset without requiring an initially healthy nFAULT; success retains the software latch, and a separate ACK and wake remain necessary. See [IMODE and recovery](docs/IMODE_RECOVERY.md). Hardware behavior and guarded STM32 capture remain unverified.

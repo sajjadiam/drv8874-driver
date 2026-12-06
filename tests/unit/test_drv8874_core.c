@@ -146,6 +146,7 @@ static drv8874_config_t ph_en_config(fake_port_t *port)
     cfg.port.set_sleep = fake_sleep;
     cfg.port.read_fault = fake_fault;
     cfg.control_mode = DRV8874_CONTROL_PH_EN;
+    cfg.imode = DRV8874_IMODE_GND;
     cfg.initial_action = DRV8874_SAFE_SLEEP;
     cfg.fault_action = DRV8874_SAFE_SLEEP;
     cfg.fault_policy = DRV8874_FAULT_LATCH_MANUAL;
@@ -1143,6 +1144,146 @@ static void test_guard_config(void)
     assert(port.input_calls == 0U && port.sleep_calls == 0U);
 }
 
+/* All strap combinations are decoded independently of current sensing or wiring. */
+static void test_imode_matrix(void)
+{
+    const drv8874_imode_t straps[] = {
+        DRV8874_IMODE_GND, DRV8874_IMODE_20K, DRV8874_IMODE_62K, DRV8874_IMODE_HIZ
+    };
+    unsigned int i;
+    for (i = 0U; i < sizeof(straps) / sizeof(straps[0]); ++i) {
+        fake_port_t port = {0};
+        drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+        drv8874_config_t cfg = ph_en_config(&port);
+        drv8874_imode_info_t info;
+        cfg.imode = straps[i];
+        assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+        assert(drv8874_get_imode_info(&driver, &info) == DRV8874_RESULT_OK);
+        assert(info.imode == straps[i]);
+        assert(info.chopping == ((i == 1U || i == 2U) ?
+            DRV8874_CHOPPING_CBC : DRV8874_CHOPPING_FIXED_OFF_TIME));
+        assert(info.ocp_response == (i >= 2U ? DRV8874_OCP_LATCHED_OFF :
+            DRV8874_OCP_AUTO_RETRY));
+        assert(info.nfault_reports_chopping == (i == 1U || i == 2U));
+        wake_ready(&driver);
+        assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, DRV8874_DUTY_MAX) ==
+            ((i == 1U || i == 2U) ? DRV8874_RESULT_UNSUPPORTED : DRV8874_RESULT_OK));
+        assert(drv8874_drive(&driver, DRV8874_DIRECTION_FORWARD, 9999U) ==
+               DRV8874_RESULT_OK);
+    }
+}
+
+/* Unknown straps are rejected before any hardware callbacks. */
+static void test_imode_invalid(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = ph_en_config(&port);
+    cfg.imode = DRV8874_IMODE_UNSPECIFIED;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_INVALID_ARGUMENT);
+    cfg.imode = DRV8874_IMODE_COUNT;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_INVALID_ARGUMENT);
+    assert(port.sleep_calls == 0U && port.input_calls == 0U);
+}
+
+/* Independent mode disables chopping even with a CBC strap. */
+static void test_imode_independent(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = ph_en_config(&port);
+    drv8874_imode_info_t info;
+    drv8874_half_bridge_command_t cmd = {DRV8874_HALF_BRIDGE_PWM, DRV8874_DUTY_MAX};
+    cfg.control_mode = DRV8874_CONTROL_INDEPENDENT;
+    cfg.imode = DRV8874_IMODE_62K;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    assert(drv8874_get_imode_info(&driver, &info) == DRV8874_RESULT_OK);
+    assert(info.chopping == DRV8874_CHOPPING_DISABLED && !info.nfault_reports_chopping);
+    assert(info.ocp_response == DRV8874_OCP_LATCHED_OFF);
+    wake_ready(&driver);
+    assert(drv8874_set_half_bridge(&driver, DRV8874_HALF_BRIDGE_1, &cmd) ==
+           DRV8874_RESULT_OK);
+}
+
+/* CBC nFAULT remains ambiguous: the conservative manual policy latches it. */
+static void test_cbc_conservative_fault(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = guarded_config(&port);
+    cfg.imode = DRV8874_IMODE_20K;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    wake_ready(&driver);
+    fake_capture_edge(&port);
+    assert(drv8874_service(&driver, 3000U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(driver.fault_latched && port.inhibited && port.sleeping);
+}
+
+/* Exercise explicit latched-off reset with a delayed post-callback timestamp. */
+static void test_latched_reset(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = guarded_config(&port);
+    cfg.imode = DRV8874_IMODE_HIZ;
+    cfg.recovery_delay_us = 0U;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    wake_ready(&driver);
+    port.fault_active = true;
+    assert(drv8874_poll_fault(&driver, 3000U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(drv8874_request_recovery(&driver, 4000U) == DRV8874_RESULT_ACCEPTED);
+    assert(driver.runtime_state == DRV8874_STATE_RESET_ANCHOR && port.sleeping);
+    assert(drv8874_service(&driver, 4500U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(driver.next_deadline_us == 5500U);
+    assert(drv8874_service(&driver, 5499U) == DRV8874_RESULT_IN_PROGRESS);
+    port.fault_active = false;
+    assert(drv8874_service(&driver, 5500U) == DRV8874_RESULT_OK);
+    assert(driver.runtime_state == DRV8874_STATE_SLEEPING && driver.fault_latched);
+    assert(port.inhibited && port.sleeping);
+    assert(drv8874_wake(&driver, 5501U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(drv8874_clear_fault_latch(&driver) == DRV8874_RESULT_OK);
+    assert(port.sleeping && !port.inhibited);
+}
+
+/* A persistent fault after sleep reset must not release nSLEEP or the latch. */
+static void test_latched_reset_persistent(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = ph_en_config(&port);
+    cfg.imode = DRV8874_IMODE_62K;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    wake_ready(&driver);
+    port.fault_active = true;
+    assert(drv8874_poll_fault(&driver, 3000U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(drv8874_request_recovery(&driver, UINT32_MAX - 499U) ==
+           DRV8874_RESULT_ACCEPTED);
+    assert(drv8874_service(&driver, UINT32_MAX - 499U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(driver.next_deadline_us == 500U);
+    assert(drv8874_service(&driver, 499U) == DRV8874_RESULT_IN_PROGRESS);
+    assert(drv8874_service(&driver, 500U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(driver.runtime_state == DRV8874_STATE_FAULT && driver.fault_latched);
+    assert(port.sleeping && !driver.deadline_valid);
+}
+
+/* A latched reset with no controllable nSLEEP requires external intervention. */
+static void test_reset_without_sleep(void)
+{
+    fake_port_t port = {0};
+    drv8874_t driver = DRV8874_INSTANCE_INITIALIZER;
+    drv8874_config_t cfg = ph_en_config(&port);
+    cfg.imode = DRV8874_IMODE_HIZ;
+    cfg.port.capabilities &= (drv8874_capabilities_t)~DRV8874_CAP_SLEEP_CONTROL;
+    cfg.port.set_sleep = NULL;
+    cfg.initial_action = DRV8874_SAFE_BRAKE;
+    cfg.fault_action = DRV8874_SAFE_BRAKE;
+    assert(drv8874_init(&driver, &cfg) == DRV8874_RESULT_OK);
+    port.fault_active = true;
+    assert(drv8874_poll_fault(&driver, 1000U) == DRV8874_RESULT_FAULT_ACTIVE);
+    assert(drv8874_request_recovery(&driver, 2000U) == DRV8874_RESULT_UNSUPPORTED);
+    assert(driver.fault_latched && port.sleep_calls == 0U);
+}
+
 typedef void (*test_fn_t)(void);
 typedef struct {
     const char *name;
@@ -1185,7 +1326,14 @@ static const test_entry_t tests[] = {
     {"guarded_rearm_race", test_guarded_rearm_race},
     {"guarded_inhibit_failure", test_guarded_inhibit_failure},
     {"guarded_mailbox_error", test_guarded_mailbox_error},
-    {"guard_config", test_guard_config}
+    {"guard_config", test_guard_config},
+    {"imode_matrix", test_imode_matrix},
+    {"imode_invalid", test_imode_invalid},
+    {"imode_independent", test_imode_independent},
+    {"cbc_conservative_fault", test_cbc_conservative_fault},
+    {"latched_reset", test_latched_reset},
+    {"latched_reset_persistent", test_latched_reset_persistent},
+    {"reset_without_sleep", test_reset_without_sleep}
 };
 
 int main(int argc, char **argv)

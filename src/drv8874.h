@@ -76,6 +76,37 @@ typedef enum {
     DRV8874_CONTROL_MODE_COUNT /**< Number of control modes; not a runtime mode. */
 } drv8874_control_mode_t;
 
+/** @brief Physical IMODE strap, fixed by the board (TI SLVSF66A Table 6). */
+typedef enum {
+    DRV8874_IMODE_UNSPECIFIED = 0, /**< Invalid configuration; strap must be declared. */
+    DRV8874_IMODE_GND, /**< Fixed off-time chopping; OCP auto-retry. */
+    DRV8874_IMODE_20K, /**< Cycle-by-cycle chopping; OCP auto-retry. */
+    DRV8874_IMODE_62K, /**< Cycle-by-cycle chopping; OCP latched-off. */
+    DRV8874_IMODE_HIZ, /**< Fixed off-time chopping; OCP latched-off. */
+    DRV8874_IMODE_COUNT /**< Sentinel. */
+} drv8874_imode_t;
+
+/** @brief Effective internal current-regulation scheme. */
+typedef enum {
+    DRV8874_CHOPPING_DISABLED, /**< Independent half-bridge control. */
+    DRV8874_CHOPPING_FIXED_OFF_TIME, /**< Fixed off-time scheme selected. */
+    DRV8874_CHOPPING_CBC /**< Cycle-by-cycle scheme selected. */
+} drv8874_chopping_t;
+
+/** @brief Hardware overcurrent recovery selected by IMODE. */
+typedef enum {
+    DRV8874_OCP_AUTO_RETRY,
+    DRV8874_OCP_LATCHED_OFF
+} drv8874_ocp_response_t;
+
+/** @brief Configured IC behavior, not a measurement of the actual straps or current. */
+typedef struct {
+    drv8874_imode_t imode; /**< Declared physical strap. */
+    drv8874_chopping_t chopping; /**< Scheme implied by PMODE and IMODE. */
+    drv8874_ocp_response_t ocp_response; /**< Hardware overcurrent recovery behavior. */
+    bool nfault_reports_chopping; /**< nFAULT may also indicate ITRIP in CBC. */
+} drv8874_imode_info_t;
+
 /** @brief Internal portable driver runtime state. */
 typedef enum {
     DRV8874_STATE_UNINITIALIZED = 0, /**< drv8874_init() not successfully completed. */
@@ -89,6 +120,7 @@ typedef enum {
     DRV8874_STATE_RECOVERING, /**< Explicit manual recovery deadline is active. */
     DRV8874_STATE_WAKE_GUARD, /**< nSLEEP held low until the sleep-entry guard expires. */
     DRV8874_STATE_WAKE_ANCHOR, /**< nSLEEP released; next service anchors the wake guard. */
+    DRV8874_STATE_RESET_ANCHOR, /**< Sleep reset commanded; next service anchors low guard. */
     DRV8874_STATE_COUNT /**< Number of states; not a runtime state. */
 } drv8874_state_t;
 
@@ -146,10 +178,13 @@ typedef struct {
  * @note Both delays must be less than 2^31 microseconds for wrap-safe comparisons.
  * If nSLEEP control is available, wake_delay_us must be at least DRV8874_WAKE_MIN_US.
  * With sleep-control capability, both safe actions must be DRV8874_SAFE_SLEEP.
+ * IMODE must match the hardware strap. Manual monitoring treats CBC indications as
+ * ambiguous and conservatively latches them; disabled monitoring needs external protection.
  */
 typedef struct {
     drv8874_port_t port; /**< Platform hardware abstraction. */
     drv8874_control_mode_t control_mode; /**< Selected DRV8874 control mode. */
+    drv8874_imode_t imode; /**< Required board IMODE strap; not a software register. */
     drv8874_safe_action_t initial_action; /**< Action executed during initialization. */
     drv8874_safe_action_t fault_action; /**< Action executed when fault becomes active. */
     drv8874_fault_policy_t fault_policy; /**< Disabled or manual-latched fault monitoring. */
@@ -264,6 +299,7 @@ drv8874_result_t drv8874_sleep(drv8874_t *driver);
  * @return OK or a validation, state, fault, capability or port error.
  * @pre Awake in a directional idle or driving state, with no blocking fault.
  * @warning Reversal while driving with nonzero duty is rejected.
+ * @note Full duty is unsupported for directional CBC modulation (a control edge is required).
  */
 drv8874_result_t drv8874_drive(
     drv8874_t *driver,
@@ -317,7 +353,10 @@ drv8874_result_t drv8874_poll_fault(drv8874_t *driver, uint32_t now_us);
  * @param[in,out] driver Initialized instance in FAULT state.
  * @param[in] now_us Current monotonic microsecond tick.
  * @return ACCEPTED when started, or a validation, state, fault or port error.
- * @note A fresh inactive nFAULT sample is required; service completes recovery.
+ * @note Auto-retry requires a fresh inactive nFAULT sample before accepting recovery.
+ * Latched-off IMODE instead commands sleep first and anchors a fresh low reset guard
+ * on the next service call; nFAULT must be healthy at its end. Both require nSLEEP control.
+ * Completion means safe sleep was accepted, not that powered-up fault health is proven.
  * @warning Recovery does not clear the historical latch or authorize motion.
  */
 drv8874_result_t drv8874_request_recovery(drv8874_t *driver, uint32_t now_us);
@@ -402,6 +441,15 @@ drv8874_result_t drv8874_get_capabilities(
     const drv8874_t *driver,
     drv8874_capabilities_t *capabilities
 );
+
+/**
+ * @brief Derive current-chopping and OCP behavior from configured hardware straps.
+ * @param[in] driver Initialized driver instance.
+ * @param[out] info Caller-owned destination, written only on success.
+ * @return OK or a validation error.
+ * @note Reports the selected scheme, not actual VREF/IPROPI threshold, current or pin state.
+ */
+drv8874_result_t drv8874_get_imode_info(const drv8874_t *driver, drv8874_imode_info_t *info);
 
 #ifdef __cplusplus
 }

@@ -71,3 +71,7 @@ A01–A03 changes are documented in [LIFECYCLE_HARDENING.md](LIFECYCLE_HARDENING
 ## A04/A05 portable increment
 
 [Fault guard contract](FAULT_GUARD.md) implemented in core and fake port. A04/A05 are partially addressed: actual STM32 capture/gate and hardware verification remain open; legacy ports are best effort only. A06–A11 remain open.
+
+## A06/A07 increment
+
+[IMODE and recovery](IMODE_RECOVERY.md) implements explicit strap configuration, derived mode information, conservative CBC duty and fault handling, and timed latched-off sleep reset. Host verification is pending. Actual CBC fault discrimination, board recovery and PWM quantization remain open. A08–A11 remain open.

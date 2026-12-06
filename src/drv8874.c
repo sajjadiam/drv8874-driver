@@ -51,6 +51,18 @@ static bool drv8874_deadline_reached(uint32_t now_us, uint32_t deadline_us)
     return (uint32_t)(now_us - deadline_us) < UINT32_C(0x80000000);
 }
 
+/* Decode the current-regulation scheme selected by the declared IMODE strap. */
+static bool drv8874_imode_is_cbc(drv8874_imode_t imode)
+{
+    return imode == DRV8874_IMODE_20K || imode == DRV8874_IMODE_62K;
+}
+
+/* Decode the hardware OCP reset behavior, independent of the software latch. */
+static bool drv8874_imode_is_latched(drv8874_imode_t imode)
+{
+    return imode == DRV8874_IMODE_62K || imode == DRV8874_IMODE_HIZ;
+}
+
 /* Reject inconsistent capabilities, callbacks, safe actions and timing bounds. */
 static drv8874_result_t drv8874_validate_config(const drv8874_config_t *config)
 {
@@ -69,6 +81,8 @@ static drv8874_result_t drv8874_validate_config(const drv8874_config_t *config)
     capabilities = config->port.capabilities;
 
     if (((unsigned int)config->control_mode >= (unsigned int)DRV8874_CONTROL_MODE_COUNT) ||
+       ((unsigned int)config->imode <= (unsigned int)DRV8874_IMODE_UNSPECIFIED) ||
+       ((unsigned int)config->imode >= (unsigned int)DRV8874_IMODE_COUNT) ||
        ((unsigned int)config->initial_action >= (unsigned int)DRV8874_SAFE_ACTION_COUNT) ||
        ((unsigned int)config->fault_action >= (unsigned int)DRV8874_SAFE_ACTION_COUNT) ||
        ((unsigned int)config->fault_policy >= (unsigned int)DRV8874_FAULT_POLICY_COUNT)) {
@@ -170,7 +184,9 @@ static drv8874_result_t drv8874_validate_instance(const drv8874_t *driver)
 
     if (((unsigned int)driver->runtime_state <= (unsigned int)DRV8874_STATE_UNINITIALIZED) ||
        ((unsigned int)driver->runtime_state >= (unsigned int)DRV8874_STATE_COUNT) ||
-       ((unsigned int)driver->config.control_mode >= (unsigned int)DRV8874_CONTROL_MODE_COUNT)) {
+       ((unsigned int)driver->config.control_mode >= (unsigned int)DRV8874_CONTROL_MODE_COUNT) ||
+       ((unsigned int)driver->config.imode <= (unsigned int)DRV8874_IMODE_UNSPECIFIED) ||
+       ((unsigned int)driver->config.imode >= (unsigned int)DRV8874_IMODE_COUNT)) {
         return DRV8874_RESULT_INVALID_STATE;
     }
 
@@ -178,6 +194,7 @@ static drv8874_result_t drv8874_validate_instance(const drv8874_t *driver)
        ((driver->runtime_state == DRV8874_STATE_WAKING) ||
         (driver->runtime_state == DRV8874_STATE_WAKE_GUARD) ||
         (driver->runtime_state == DRV8874_STATE_WAKE_ANCHOR) ||
+        (driver->runtime_state == DRV8874_STATE_RESET_ANCHOR) ||
         (driver->runtime_state == DRV8874_STATE_RECOVERING))) {
         return DRV8874_RESULT_INVALID_STATE;
     }
@@ -434,7 +451,8 @@ static drv8874_result_t drv8874_handle_fault_sample(
 
     if (asserted_edge ||
        ((driver->runtime_state != DRV8874_STATE_FAULT) &&
-        (driver->runtime_state != DRV8874_STATE_RECOVERING))) {
+        (driver->runtime_state != DRV8874_STATE_RECOVERING) &&
+        (driver->runtime_state != DRV8874_STATE_RESET_ANCHOR))) {
         result = drv8874_force_safe(driver);
 
         /* Enter FAULT even if the port action failed; do not claim accepted inputs. */
@@ -641,7 +659,7 @@ static drv8874_result_t drv8874_service_recovery(drv8874_t *driver, uint32_t now
         driver->deadline_valid = false;
         driver->next_deadline_us = 0U;
         drv8874_transition_state(driver, DRV8874_STATE_FAULT, DRV8874_EVENT_NONE);
-        return drv8874_record_runtime_error(driver, result);
+        return drv8874_enter_output_fault(driver, result);
     }
 
     /* Recovery restores the initial action without clearing the fault latch. */
@@ -738,6 +756,14 @@ drv8874_result_t drv8874_service(drv8874_t *driver, uint32_t now_us)
         case DRV8874_STATE_WAKING:
             return drv8874_complete_wake(driver, now_us);
 
+        case DRV8874_STATE_RESET_ANCHOR:
+            /* Timestamp is sampled after the sleep/reset callback returned. */
+            driver->next_deadline_us = now_us +
+                (driver->config.recovery_delay_us < DRV8874_SLEEP_MIN_US ?
+                 DRV8874_SLEEP_MIN_US : driver->config.recovery_delay_us);
+            drv8874_transition_state(driver, DRV8874_STATE_RECOVERING, DRV8874_EVENT_NONE);
+            return DRV8874_RESULT_IN_PROGRESS;
+
         case DRV8874_STATE_RECOVERING:
             return drv8874_service_recovery(driver, now_us);
 
@@ -819,6 +845,10 @@ drv8874_result_t drv8874_drive(
 
     if ((driver->config.control_mode != DRV8874_CONTROL_PH_EN) &&
        (driver->config.control_mode != DRV8874_CONTROL_PWM)) {
+        return drv8874_record_runtime_error(driver, DRV8874_RESULT_UNSUPPORTED);
+    }
+
+    if ((duty == DRV8874_DUTY_MAX) && drv8874_imode_is_cbc(driver->config.imode)) {
         return drv8874_record_runtime_error(driver, DRV8874_RESULT_UNSUPPORTED);
     }
 
@@ -1044,6 +1074,25 @@ drv8874_result_t drv8874_poll_fault(drv8874_t *driver, uint32_t now_us)
  * API 10: drv8874_request_recovery
  * ========================================================================= */
 
+/* Assert sleep before attempting a reset of latched-off hardware OCP. */
+static drv8874_result_t drv8874_start_sleep_reset(drv8874_t *driver, uint32_t now_us)
+{
+    drv8874_result_t result = drv8874_force_safe(driver);
+
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
+    drv8874_increment_saturated(&driver->diagnostics.recovery_attempt_count);
+    driver->next_deadline_us = now_us;
+    driver->deadline_valid = true;
+    drv8874_transition_state(
+        driver,
+        DRV8874_STATE_RESET_ANCHOR,
+        DRV8874_EVENT_RECOVERY_STARTED
+    );
+    return DRV8874_RESULT_ACCEPTED;
+}
+
 drv8874_result_t drv8874_request_recovery(drv8874_t *driver, uint32_t now_us)
 {
     drv8874_result_t result = drv8874_validate_instance(driver);
@@ -1062,6 +1111,13 @@ drv8874_result_t drv8874_request_recovery(drv8874_t *driver, uint32_t now_us)
     if (((driver->config.port.capabilities & DRV8874_CAP_FAULT_READ) == 0U) ||
        (driver->config.port.read_fault == NULL)) {
         return drv8874_record_runtime_error(driver, DRV8874_RESULT_UNSUPPORTED);
+    }
+
+    if ((driver->config.port.capabilities & DRV8874_CAP_SLEEP_CONTROL) == 0U) {
+        return drv8874_record_runtime_error(driver, DRV8874_RESULT_UNSUPPORTED);
+    }
+    if (drv8874_imode_is_latched(driver->config.imode)) {
+        return drv8874_start_sleep_reset(driver, now_us);
     }
 
     result = drv8874_read_fault_level(driver, &fault_active);
@@ -1308,5 +1364,32 @@ drv8874_result_t drv8874_get_capabilities(
     }
 
     *capabilities = driver->config.port.capabilities;
+    return DRV8874_RESULT_OK;
+}
+
+/* =========================================================================
+ * API 20: drv8874_get_imode_info
+ * ========================================================================= */
+
+drv8874_result_t drv8874_get_imode_info(const drv8874_t *driver, drv8874_imode_info_t *info)
+{
+    drv8874_result_t result = drv8874_validate_instance(driver);
+
+    if (result != DRV8874_RESULT_OK) {
+        return result;
+    }
+    if (info == NULL) {
+        return DRV8874_RESULT_NULL_ARGUMENT;
+    }
+    info->imode = driver->config.imode;
+    info->ocp_response = drv8874_imode_is_latched(info->imode) ?
+        DRV8874_OCP_LATCHED_OFF : DRV8874_OCP_AUTO_RETRY;
+    if (driver->config.control_mode == DRV8874_CONTROL_INDEPENDENT) {
+        info->chopping = DRV8874_CHOPPING_DISABLED;
+    } else {
+        info->chopping = drv8874_imode_is_cbc(info->imode) ?
+            DRV8874_CHOPPING_CBC : DRV8874_CHOPPING_FIXED_OFF_TIME;
+    }
+    info->nfault_reports_chopping = info->chopping == DRV8874_CHOPPING_CBC;
     return DRV8874_RESULT_OK;
 }
