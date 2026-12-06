@@ -50,3 +50,7 @@ RC02: H06/H07; RC07: H08/H09; RC08: H01–H07; RC09: H01/H10/H11; firmware stack
 References:
 - https://www.ti.com/lit/ds/symlink/drv8874.pdf
 - https://www.st.com/resource/en/reference_manual/rm0454-stm32g0x0-advanced-armbased-32bit-mcus-stmicroelectronics.pdf
+
+## Vendor evidence disposition
+
+See [vendor evidence review](DATASHEET_TEST_COVERAGE.md). Reuse TI intrinsic device specifications, typical waveforms and thermal simulations as appropriate; do not repeat semiconductor characterization in ordinary HIL. All board-dependent H01–H12 results remain NOT_RUN. H02 must explicitly test the startup nFAULT transient shown in TI Fig.28 (RC10); a healthy startup indication may trip the current EXTI guard. Test and resolve before guarded release; do not bypass fault monitoring.

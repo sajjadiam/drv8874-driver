@@ -61,3 +61,7 @@ API 9.0 revision 9547835093f5da665f2ae6517b0be22652416890 passed host run 476457
 ## Stabilization pass 4 — hardware validation plan
 
 Revision ce15795708aa7489d1f72f2a694f0d800e04b34a: host 47647242237, STM32 47647242190, static analysis 47647242240 all passed (65 core scenarios and 12 register/integration groups per compiler). Added [hardware protocol](HARDWARE_VALIDATION.md) and [result template](HIL_RESULTS_TEMPLATE.csv). RC02, RC07–RC09 and linked stack remain open until applicable measurements and review. No physical testing or license selection; no release tag. API unchanged.
+
+## Vendor evidence follow-up
+
+[Datasheet test coverage](DATASHEET_TEST_COVERAGE.md) maps TI evidence to HIL and identifies RC10: startup nFAULT transient in Fig.28 can abort guarded wake. Open release blocker; source unchanged and physical reproduction pending. No HIL row marked PASS.
